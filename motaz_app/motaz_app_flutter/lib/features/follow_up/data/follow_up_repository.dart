@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/drift.dart';
@@ -12,42 +13,172 @@ import '../../../features/returns/data/return_repository.dart';
 import 'follow_up_task.dart';
 
 class FollowUpRepository {
-  FollowUpRepository(this._db, this._returnRepository);
+  FollowUpRepository(
+    this._db,
+    this._returnRepository, {
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now;
+
+  final DateTime Function() _now;
 
   final AppDatabase _db;
   final ReturnRepository _returnRepository;
   final _uuid = const Uuid();
 
   Stream<List<FollowUpTask>> watchTasks() {
-    return _db
-        .customSelect(
-          'SELECT 1 AS marker',
-          readsFrom: {
-            _db.clients,
-            _db.products,
-            _db.salesInvoices,
-            _db.salesInvoiceLines,
-            _db.receipts,
-            _db.receiptAllocations,
-            _db.salesReturns,
-            _db.salesReturnLines,
-          },
-        )
-        .watch()
-        .asyncMap((_) => loadTasks());
+    return Stream<void>.multi((controller) {
+      final changes = _db
+          .customSelect(
+            'SELECT 1 AS marker',
+            readsFrom: {
+              _db.clients,
+              _db.products,
+              _db.salesInvoices,
+              _db.salesInvoiceLines,
+              _db.receipts,
+              _db.receiptAllocations,
+              _db.salesReturns,
+              _db.salesReturnLines,
+              _db.followUpTaskStates,
+            },
+          )
+          .watch()
+          .listen((_) => controller.add(null), onError: controller.addError);
+      final timer = Timer.periodic(
+        const Duration(minutes: 1),
+        (_) => controller.add(null),
+      );
+      controller.onCancel = () {
+        timer.cancel();
+        unawaited(changes.cancel());
+      };
+    }).asyncMap((_) => loadTasks());
   }
 
-  Future<List<FollowUpTask>> loadTasks() async {
+  Future<List<FollowUpTask>> loadTasks({bool includeUpcoming = false}) async {
     final tasks = <FollowUpTask>[];
     tasks.addAll(await _loadCreditLimitTasks());
     tasks.addAll(await _loadInvoiceGapTasks());
     tasks.addAll(await _loadExpiredProductTasks());
-    tasks.sort((a, b) {
-      final priority = b.priority.compareTo(a.priority);
-      if (priority != 0) return priority;
-      return a.clientName.compareTo(b.clientName);
+    final now = _now();
+    final scheduled = await _db.transaction(() async {
+      final states = {
+        for (final row in await _db.select(_db.followUpTaskStates).get())
+          row.taskKey: row,
+      };
+      final result = <FollowUpTask>[];
+      for (final task in tasks) {
+        var state = states.remove(task.key);
+        final occurredAt = task.dueAt ?? state?.firstSeenAt ?? now;
+        if (state == null) {
+          state = await _db
+              .into(_db.followUpTaskStates)
+              .insertReturning(
+                FollowUpTaskStatesCompanion.insert(
+                  taskKey: task.key,
+                  episodeKey: task.episodeKey,
+                  firstSeenAt: occurredAt,
+                ),
+              );
+        } else if (state.episodeKey != task.episodeKey) {
+          final legacyCredit =
+              task.type == FollowUpTaskType.creditLimit &&
+              state.episodeKey.isEmpty;
+          await (_db.update(
+            _db.followUpTaskStates,
+          )..where((t) => t.id.equals(state!.id))).write(
+            FollowUpTaskStatesCompanion(
+              episodeKey: Value(task.episodeKey),
+              firstSeenAt: Value(occurredAt),
+              snoozedUntil: legacyCredit
+                  ? const Value.absent()
+                  : const Value(null),
+              lastNotifiedDay: legacyCredit
+                  ? const Value.absent()
+                  : const Value(null),
+            ),
+          );
+          state = state.copyWith(
+            episodeKey: task.episodeKey,
+            firstSeenAt: occurredAt,
+            snoozedUntil: legacyCredit
+                ? Value(state.snoozedUntil)
+                : const Value(null),
+            lastNotifiedDay: legacyCredit
+                ? Value(state.lastNotifiedDay)
+                : const Value(null),
+          );
+        } else if (state.firstSeenAt != occurredAt) {
+          await (_db.update(
+            _db.followUpTaskStates,
+          )..where((t) => t.id.equals(state!.id))).write(
+            FollowUpTaskStatesCompanion(firstSeenAt: Value(occurredAt)),
+          );
+          state = state.copyWith(firstSeenAt: occurredAt);
+        }
+        result.add(
+          task.withState(
+            firstSeenAt: state.firstSeenAt,
+            notificationId: 6000 + state.id,
+            snoozedUntil: state.snoozedUntil,
+            lastNotifiedDay: state.lastNotifiedDay,
+          ),
+        );
+      }
+      for (final state in states.values) {
+        await (_db.delete(
+          _db.followUpTaskStates,
+        )..where((t) => t.id.equals(state.id))).go();
+      }
+      return result;
     });
-    return tasks;
+    final visible = scheduled
+        .where(
+          (task) =>
+              includeUpcoming ||
+              (!(task.dueAt?.isAfter(now) ?? false) &&
+                  !(task.snoozedUntil?.isAfter(now) ?? false)),
+        )
+        .toList();
+    visible.sort((a, b) {
+      final time = b.firstSeenAt!.compareTo(a.firstSeenAt!);
+      if (time != 0) {
+        return time;
+      }
+      final name = a.clientName.compareTo(b.clientName);
+      return name != 0 ? name : a.notificationId!.compareTo(b.notificationId!);
+    });
+    return visible;
+  }
+
+  Future<void> snooze(FollowUpTask task, DateTime until) async {
+    if (!until.isAfter(_now())) throw ArgumentError('اختر موعدًا في المستقبل');
+    final count =
+        await (_db.update(_db.followUpTaskStates)..where(
+              (t) =>
+                  t.taskKey.equals(task.key) &
+                  t.episodeKey.equals(task.episodeKey),
+            ))
+            .write(FollowUpTaskStatesCompanion(snoozedUntil: Value(until)));
+    if (count == 0) throw StateError('تغيرت المهمة، أعد تحميل القائمة');
+  }
+
+  Future<void> recordNotification(FollowUpTask task, String day) async {
+    await (_db.update(_db.followUpTaskStates)..where(
+          (t) =>
+              t.taskKey.equals(task.key) & t.episodeKey.equals(task.episodeKey),
+        ))
+        .write(FollowUpTaskStatesCompanion(lastNotifiedDay: Value(day)));
+  }
+
+  Future<bool> isCurrentSchedule(FollowUpTask task) async {
+    final state = await (_db.select(
+      _db.followUpTaskStates,
+    )..where((t) => t.taskKey.equals(task.key))).getSingleOrNull();
+    return state != null &&
+        state.episodeKey == task.episodeKey &&
+        state.snoozedUntil?.millisecondsSinceEpoch ==
+            task.snoozedUntil?.millisecondsSinceEpoch;
   }
 
   Future<void> renewProductionDate({
@@ -154,34 +285,36 @@ class FollowUpRepository {
     final rows = await _db
         .customSelect(
           '''
-SELECT *
-FROM (
-  SELECT
-    c.id AS client_id,
-    c.display_name AS client_name,
-    c.credit_limit AS credit_limit,
-    COALESCE((
-      SELECT SUM(total)
-      FROM sales_invoices
-      WHERE client_id = c.id AND status = ?
-    ), 0)
-    - COALESCE((
-      SELECT SUM(amount)
-      FROM receipts
-      WHERE client_id = c.id AND status = ?
-    ), 0)
-    - COALESCE((
-      SELECT SUM(sr.total_returned_amount)
-      FROM sales_returns sr
-      INNER JOIN sales_invoices si ON si.id = sr.invoice_id
-      WHERE si.client_id = c.id AND sr.status = ?
-    ), 0) AS balance
-  FROM clients c
-  WHERE c.is_active = 1
-    AND c.credit_limit IS NOT NULL
-    AND c.credit_limit > 0
-) ranked
-WHERE balance >= credit_limit
+WITH ledger AS (
+  SELECT client_id, total AS delta, MAX(invoice_date, created_at) AS event_at,
+         0 AS event_order, id AS event_id
+  FROM sales_invoices WHERE status = ?
+  UNION ALL
+  SELECT client_id, -amount, MAX(receipt_date, created_at), 1, id
+  FROM receipts WHERE status = ?
+  UNION ALL
+  SELECT si.client_id, -sr.total_returned_amount,
+         MAX(sr.return_date, sr.created_at), 2, sr.id
+  FROM sales_returns sr JOIN sales_invoices si ON si.id = sr.invoice_id
+  WHERE sr.status = ?
+), running AS (
+  SELECT l.*, c.credit_limit,
+    SUM(l.delta) OVER (
+      PARTITION BY l.client_id ORDER BY l.event_at, l.event_order, l.event_id
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS balance
+  FROM ledger l JOIN clients c ON c.id = l.client_id
+  WHERE c.is_active = 1 AND c.credit_limit > 0
+), totals AS (
+  SELECT client_id, SUM(delta) AS balance,
+    MAX(CASE WHEN balance >= credit_limit AND balance - delta < credit_limit
+      THEN event_at END) AS crossed_at
+  FROM running GROUP BY client_id
+)
+SELECT c.id AS client_id, c.display_name AS client_name, c.phone AS client_phone,
+       c.credit_limit, t.balance, t.crossed_at
+FROM totals t JOIN clients c ON c.id = t.client_id
+WHERE t.balance >= c.credit_limit
 ''',
           variables: [
             Variable(RecordStatus.ACTIVE.index),
@@ -195,6 +328,7 @@ WHERE balance >= credit_limit
       final clientName = row.read<String>('client_name');
       final balance = row.read<int>('balance');
       final limit = row.read<int>('credit_limit');
+      final crossedAt = _readDate(row, 'crossed_at') ?? _now();
       return FollowUpTask(
         type: FollowUpTaskType.creditLimit,
         clientId: row.read<String>('client_id'),
@@ -203,8 +337,11 @@ WHERE balance >= credit_limit
         message:
             '$clientName وصل إلى حد الرصيد المتبقي. الرصيد الحالي ${_money(balance)} والحد ${_money(limit)}.',
         priority: 3,
+        phone: row.readNullable<String>('client_phone'),
         amount: balance,
         limit: limit,
+        dueAt: crossedAt,
+        episodeKey: 'credit:${crossedAt.millisecondsSinceEpoch}',
       );
     }).toList();
   }
@@ -216,8 +353,13 @@ WHERE balance >= credit_limit
 SELECT
   c.id AS client_id,
   c.display_name AS client_name,
+  c.phone AS client_phone,
+  c.created_at AS client_created_at,
   c.invoice_check_interval_days AS interval_days,
-  MAX(si.invoice_date) AS last_invoice_date
+  MAX(si.invoice_date) AS last_invoice_date,
+  (SELECT created_at FROM sales_invoices latest
+   WHERE latest.client_id = c.id AND latest.status = si.status
+   ORDER BY latest.invoice_date DESC, latest.created_at DESC, latest.id DESC LIMIT 1) AS last_invoice_created_at
 FROM clients c
 LEFT JOIN sales_invoices si
   ON si.client_id = c.id AND si.status = ?
@@ -230,15 +372,22 @@ GROUP BY c.id, c.display_name, c.invoice_check_interval_days
         )
         .get();
 
-    final now = DateTime.now();
+    final now = _now();
     final tasks = <FollowUpTask>[];
     for (final row in rows) {
       final lastInvoiceDate = _readDate(row, 'last_invoice_date');
       final intervalDays = row.read<int>('interval_days');
+      final createdAt =
+          _readDate(row, 'last_invoice_created_at') ??
+          _readDate(row, 'client_created_at') ??
+          now;
+      final dueAt =
+          (lastInvoiceDate ?? _readDate(row, 'client_created_at') ?? now).add(
+            Duration(days: intervalDays),
+          );
       final days = lastInvoiceDate == null
           ? intervalDays
           : now.difference(lastInvoiceDate).inDays;
-      if (days < intervalDays) continue;
 
       final clientName = row.read<String>('client_name');
       final message = lastInvoiceDate == null
@@ -252,6 +401,10 @@ GROUP BY c.id, c.display_name, c.invoice_check_interval_days
           title: 'متابعة عميل بدون فاتورة جديدة',
           message: message,
           priority: 2,
+          phone: row.readNullable<String>('client_phone'),
+          dueAt: dueAt.isAfter(createdAt) ? dueAt : createdAt,
+          episodeKey: lastInvoiceDate?.toIso8601String() ?? 'no-invoice',
+          lastInvoiceDate: lastInvoiceDate,
           daysCount: days,
         ),
       );
@@ -278,6 +431,7 @@ FROM (
       WHERE srl.invoice_line_id = sil.id AND line_sr.status = ?
     ), 0) AS remaining_quantity,
     sil.production_date AS production_date,
+    sil.created_at AS line_created_at,
     si.local_ref AS invoice_ref,
     si.total
       - COALESCE((
@@ -293,6 +447,7 @@ FROM (
       ), 0) AS remaining_balance,
     c.id AS client_id,
     c.display_name AS client_name,
+    c.phone AS client_phone,
     p.name AS product_name,
     p.shelf_life_days AS shelf_life_days
   FROM sales_invoice_lines sil
@@ -316,15 +471,15 @@ WHERE remaining_balance > 0
         )
         .get();
 
-    final now = DateTime.now();
+    final now = _now();
     final tasks = <FollowUpTask>[];
     for (final row in rows) {
       final productionDate = _readDate(row, 'production_date');
       if (productionDate == null) continue;
       final shelfLifeDays = row.read<int>('shelf_life_days');
       final expiryDate = productionDate.add(Duration(days: shelfLifeDays));
+      final createdAt = _readDate(row, 'line_created_at') ?? expiryDate;
       final expiredDays = now.difference(expiryDate).inDays;
-      if (expiredDays < 0) continue;
 
       final clientName = row.read<String>('client_name');
       final productName = row.read<String>('product_name');
@@ -338,6 +493,9 @@ WHERE remaining_balance > 0
           message:
               '$productName في فاتورة $invoiceRef للعميل $clientName انتهت صلاحيته منذ ${expiredDays + 1} يوم.',
           priority: 4,
+          phone: row.readNullable<String>('client_phone'),
+          dueAt: expiryDate.isAfter(createdAt) ? expiryDate : createdAt,
+          episodeKey: productionDate.toIso8601String(),
           daysCount: expiredDays + 1,
           invoiceId: row.read<String>('invoice_id'),
           invoiceRef: invoiceRef,

@@ -6,17 +6,31 @@ import 'package:go_router/go_router.dart';
 import '../../../core/database/device_service.dart';
 import '../../../core/database/enums/party_account.dart';
 import '../../../core/utils/money_formatter.dart';
+import '../../../core/utils/date_range.dart';
 import '../../../shared/widgets/app_drawer.dart';
+import '../../../shared/widgets/date_range_picker.dart';
 import '../application/party_balance_providers.dart';
 import '../data/party_balance_transaction.dart';
+import '../data/party_transaction_filter.dart';
 
-class PartyBalanceDetailScreen extends ConsumerWidget {
+class PartyBalanceDetailScreen extends ConsumerStatefulWidget {
   const PartyBalanceDetailScreen({super.key, required this.party});
 
   final PartyAccount party;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<PartyBalanceDetailScreen> createState() =>
+      _PartyBalanceDetailScreenState();
+}
+
+class _PartyBalanceDetailScreenState
+    extends ConsumerState<PartyBalanceDetailScreen> {
+  PartyAccount get party => widget.party;
+  DateRange _range = DateRange.allTime();
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
     final balanceAsync = ref.watch(partyBalanceProvider(party));
     final transactionsAsync = ref.watch(
       partyBalanceTransactionsProvider(party),
@@ -39,6 +53,7 @@ class PartyBalanceDetailScreen extends ConsumerWidget {
             padding: const EdgeInsets.all(16),
             children: [
               balanceAsync.when(
+                skipLoadingOnReload: true,
                 data: (balance) => _BalanceHeader(
                   party: party,
                   balance: balance,
@@ -57,40 +72,97 @@ class PartyBalanceDetailScreen extends ConsumerWidget {
                 ),
               ),
               const SizedBox(height: 12),
+              Autocomplete<String>(
+                optionsBuilder: (value) => PartyTransactionFilter(
+                  range: _range,
+                ).suggestions(transactionsAsync.value ?? const [], value.text),
+                onSelected: (name) {
+                  setState(() => _query = name);
+                  FocusManager.instance.primaryFocus?.unfocus();
+                },
+                fieldViewBuilder: (context, controller, focus, submit) =>
+                    TextFormField(
+                      key: const ValueKey('party-transaction-search'),
+                      controller: controller,
+                      focusNode: focus,
+                      onChanged: (value) => setState(() => _query = value),
+                      onFieldSubmitted: (_) => submit(),
+                      decoration: InputDecoration(
+                        labelText: 'بحث باسم أو وصف المعاملة',
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: _query.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: 'مسح البحث',
+                                icon: const Icon(Icons.close),
+                                onPressed: () {
+                                  controller.clear();
+                                  focus.unfocus();
+                                  setState(() => _query = '');
+                                },
+                              ),
+                      ),
+                    ),
+              ),
+              const SizedBox(height: 12),
+              DateRangePickerWidget(
+                initialRange: _range,
+                onRangeChanged: (range) => setState(() => _range = range),
+              ),
+              const SizedBox(height: 12),
               transactionsAsync.when(
+                skipLoadingOnReload: true,
                 data: (transactions) {
-                  if (transactions.isEmpty) {
+                  final filtered = PartyTransactionFilter(
+                    range: _range,
+                    query: _query,
+                  ).apply(transactions);
+                  if (filtered.isEmpty) {
                     return const Padding(
                       padding: EdgeInsets.symmetric(vertical: 48),
-                      child: Center(child: Text('لا توجد معاملات')),
+                      child: Center(child: Text('لا توجد معاملات مطابقة')),
                     );
                   }
                   return Column(
-                    children: transactions.map((transaction) {
-                      final canEdit =
-                          transaction.type ==
-                          PartyBalanceTransactionType.manualAddition;
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: _TransactionTile(
-                          transaction: transaction,
-                          onEdit: canEdit
-                              ? () => _showAdjustmentDialog(
-                                  context,
-                                  ref,
-                                  transaction: transaction,
-                                )
-                              : null,
-                          onDelete: canEdit
-                              ? () => _confirmDeleteAdjustment(
-                                  context,
-                                  ref,
-                                  transaction,
-                                )
-                              : null,
+                    children: [
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('صافي النتائج'),
+                        trailing: Text(
+                          formatMoney(
+                            filtered.fold<int>(
+                              0,
+                              (sum, row) => sum + row.amount,
+                            ),
+                          ),
                         ),
-                      );
-                    }).toList(),
+                      ),
+                      ...filtered.map((transaction) {
+                        final canEdit =
+                            transaction.type ==
+                            PartyBalanceTransactionType.manualAddition;
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: _TransactionTile(
+                            transaction: transaction,
+                            onEdit: canEdit
+                                ? () => _showAdjustmentDialog(
+                                    context,
+                                    ref,
+                                    transaction: transaction,
+                                  )
+                                : null,
+                            onDelete: canEdit
+                                ? () => _confirmDeleteAdjustment(
+                                    context,
+                                    ref,
+                                    transaction,
+                                  )
+                                : null,
+                          ),
+                        );
+                      }),
+                    ],
                   );
                 },
                 loading: () => const Center(child: CircularProgressIndicator()),

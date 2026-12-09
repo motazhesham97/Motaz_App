@@ -27,6 +27,7 @@ import '../../features/reports/presentation/free_sample_report_screen.dart';
 import '../../features/reports/presentation/profit_report_screen.dart';
 import '../../features/reports/presentation/reports_home_screen.dart';
 import '../../features/reports/presentation/sales_report_screen.dart';
+import '../../features/reports/presentation/sold_products_report_screen.dart';
 import '../../features/returns/presentation/return_form_screen.dart';
 import '../../features/returns/presentation/return_list_screen.dart';
 import '../../features/settings/presentation/log_viewer_screen.dart';
@@ -166,6 +167,10 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/reports/sales',
             builder: (context, state) => const SalesReportScreen(),
+          ),
+          GoRoute(
+            path: '/reports/sold-products',
+            builder: (context, state) => const SoldProductsReportScreen(),
           ),
           GoRoute(
             path: '/reports/profit',

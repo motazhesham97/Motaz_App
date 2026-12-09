@@ -296,7 +296,6 @@ void main() {
       expect(harness.prefs.getString('local_data_marker'), 'keep-local-data');
       expect(harness.client.calls, [
         'jwtRefresh.refreshAccessToken',
-        'serverpod_auth_core.status.signOutDevice',
       ]);
     },
   );

@@ -14,6 +14,17 @@ rootProject.layout.buildDirectory.value(newBuildDir)
 subprojects {
     val newSubprojectBuildDir: Directory = newBuildDir.dir(project.name)
     project.layout.buildDirectory.value(newSubprojectBuildDir)
+    if (project.name == "flutter_timezone") {
+        // Use the app's Kotlin toolchain, not the plugin's legacy 1.7 compiler.
+        buildscript.configurations.configureEach {
+            resolutionStrategy.eachDependency {
+                if (requested.group == "org.jetbrains.kotlin" &&
+                    requested.name == "kotlin-gradle-plugin") {
+                    useVersion("2.2.20")
+                }
+            }
+        }
+    }
 }
 subprojects {
     project.evaluationDependsOn(":app")

@@ -37,8 +37,14 @@ void main() {
 
       expect(find.byType(AlertDialog), findsOneWidget);
 
-      await tester.tap(find.byType(TextField).first);
-      await tester.enterText(find.byType(TextField).first, '1000');
+      final amountField = find
+          .descendant(
+            of: find.byType(AlertDialog),
+            matching: find.byType(TextField),
+          )
+          .first;
+      await tester.tap(amountField);
+      await tester.enterText(amountField, '1000');
       await tester.pump();
 
       await tester.tap(find.byType(TextButton).first);

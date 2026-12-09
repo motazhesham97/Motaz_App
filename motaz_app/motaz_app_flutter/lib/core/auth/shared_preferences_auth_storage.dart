@@ -8,6 +8,7 @@ class SharedPreferencesAuthStorage implements KeyValueStorage {
 
   @override
   Future<String?> get(String key) async {
+    await _prefs.reload();
     return _prefs.getString(key);
   }
 

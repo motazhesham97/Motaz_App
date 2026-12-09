@@ -17,9 +17,11 @@ class PullProcessor {
     required server.Client serverClient,
     Future<server.PullResponse> Function(server.PullRequest)? pullOverride,
     Future<bool> Function()? restoreReconcileCheck,
+    Future<bool> Function()? canApply,
   }) : _db = db,
        _serverClient = serverClient,
        _pullOverride = pullOverride,
+       _canApply = canApply,
        _restoreReconcileCheck =
            restoreReconcileCheck ??
            LocalDatabaseBackupService.hasRestoreReconcileMarker;
@@ -28,12 +30,14 @@ class PullProcessor {
   final server.Client _serverClient;
   final Future<server.PullResponse> Function(server.PullRequest)? _pullOverride;
   final Future<bool> Function() _restoreReconcileCheck;
+  final Future<bool> Function()? _canApply;
   static const int _defaultLimit = 100;
   static final _uuid = const Uuid();
 
   Future<void> pullAllEntityTypes({bool forceFull = false}) async {
     final detectRestoreConflicts = await _restoreReconcileCheck();
     for (final entityType in _syncableEntityTypes) {
+      if (_canApply != null && !await _canApply()) return;
       await _pullForEntityType(
         entityType,
         forceFull: forceFull || detectRestoreConflicts,
@@ -54,6 +58,7 @@ class PullProcessor {
 
   Future<void> pullPendingConflicts() async {
     final conflicts = await _serverClient.sync.listPendingConflicts();
+    if (_canApply != null && !await _canApply()) return;
     AppLogger.sync.info('Pulled ${conflicts.length} pending conflicts');
     final serverConflictIds = <String>[];
     for (final conflict in conflicts) {
@@ -98,6 +103,7 @@ class PullProcessor {
       final response =
           await (_pullOverride?.call(request) ??
               _serverClient.sync.pull(request));
+      if (_canApply != null && !await _canApply()) return;
       if (response.rows.isEmpty) {
         if (response.hasMore) {
           throw StateError('Server returned an empty pull page with hasMore');

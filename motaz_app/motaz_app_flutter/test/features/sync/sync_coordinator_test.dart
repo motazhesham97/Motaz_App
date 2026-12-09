@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:drift/drift.dart';
+import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:motaz_app_client/motaz_app_client.dart' as server;
@@ -14,6 +14,7 @@ import 'package:motaz_app_flutter/features/profit_distribution/data/distribution
 import 'package:motaz_app_flutter/features/profit_distribution/data/profit_engine.dart';
 import 'package:motaz_app_flutter/features/sync/application/sync_coordinator.dart';
 import 'package:motaz_app_flutter/features/sync/domain/sync_state.dart';
+import 'package:motaz_app_flutter/features/sync/application/sync_execution_lease.dart';
 
 AppDatabase _createInMemoryDatabase() {
   return AppDatabase(
@@ -112,6 +113,30 @@ void main() {
 
   group('SyncCoordinator offline-first behavior', () {
     test(
+      'loads persisted background success without acquiring its still-held sync lease',
+      () async {
+        final background = SyncExecutionLease(db);
+        expect(await background.acquire(), isTrue);
+        try {
+          final at = DateTime(2026, 12, 9, 18);
+          await background.saveCheckpoint('success', at);
+          await background.saveCheckpoint(
+            'upload',
+            at.subtract(const Duration(seconds: 2)),
+          );
+          await coordinator.refreshPersistedState();
+          expect(coordinator.currentState.lastSyncedAt, at);
+          expect(
+            coordinator.currentState.lastUploadedAt,
+            at.subtract(const Duration(seconds: 2)),
+          );
+          expect(await background.isOwner(), isTrue);
+        } finally {
+          await background.release();
+        }
+      },
+    );
+    test(
       'keeps pending local data unchanged when sync is requested offline',
       () async {
         await coordinator.syncNow();
@@ -123,8 +148,8 @@ void main() {
           db.syncOutbox,
         )..where((t) => t.id.equals(_outboxId))).getSingle();
 
-        expect(coordinator.currentState.status, SyncPhase.error);
-        expect(coordinator.currentState.errorMessage, 'No internet connection');
+        expect(coordinator.currentState.status, SyncPhase.waiting);
+        expect(coordinator.currentState.errorMessage, isNull);
         expect(product.name, 'Offline Product');
         expect(product.syncStatus, SyncStatus.PENDING);
         expect(outbox.entityType, ParentEntityType.PRODUCT);

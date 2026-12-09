@@ -152,6 +152,7 @@ CREATE TABLE IF NOT EXISTS $_metadataTable (
   ];
 
   static const _resetDeleteOrder = [
+    'follow_up_task_states',
     'local_attachment_staging',
     'attachment_metadata',
     'sales_return_lines',

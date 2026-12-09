@@ -8,7 +8,9 @@ import 'package:serverpod_auth_core_client/serverpod_auth_core_client.dart'
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app.dart';
+import 'core/background/app_background_lifecycle.dart';
 import 'core/auth/app_auth_session_manager.dart';
+import 'core/auth/auth_session_guard.dart';
 import 'core/auth/shared_preferences_auth_storage.dart';
 import 'core/database/app_database.dart';
 import 'core/database/database_provider.dart';
@@ -24,7 +26,15 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   await AppLogger.initialize();
-  await FollowUpNotificationService.initialize();
+  try {
+    await FollowUpNotificationService.initialize();
+  } catch (error, stackTrace) {
+    AppLogger.sync.warning(
+      'Background setup will retry after startup',
+      error,
+      stackTrace,
+    );
+  }
   try {
     await LocalDatabaseBackupService.ensureExportDirectories();
     await LocalDatabaseBackupService.applyPendingImportIfAny();
@@ -61,12 +71,11 @@ void main() async {
       },
     );
     final sessionManager = AppAuthSessionManager(
+      guard: AuthSessionGuard(database: database),
       caller: auth_core.Caller(client),
-      storage: auth_core.CachedClientAuthSuccessStorage(
-        delegate: auth_core.KeyValueClientAuthSuccessStorage(
-          keyValueStorage: SharedPreferencesAuthStorage(
-            await SharedPreferences.getInstance(),
-          ),
+      storage: auth_core.KeyValueClientAuthSuccessStorage(
+        keyValueStorage: SharedPreferencesAuthStorage(
+          await SharedPreferences.getInstance(),
         ),
       ),
     );
@@ -90,7 +99,7 @@ void main() async {
           serverpodClientProvider.overrideWithValue(client),
           sessionManagerProvider.overrideWithValue(sessionManager),
         ],
-        child: const FastikaApp(),
+        child: const AppBackgroundLifecycle(child: FastikaApp()),
       ),
     );
   } catch (error) {

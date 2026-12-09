@@ -845,10 +845,12 @@ void main() {
           deviceId: _deviceId,
         );
         var failInvoice = true;
+        var retryNow = _now;
         final pushedTypes = <String>[];
         final processor = OutboxProcessor(
           db: db,
           serverClient: server.Client('http://127.0.0.1:1/'),
+          now: () => retryNow,
           pushOverride: (request) async {
             pushedTypes.add(request.entityType);
             if (failInvoice && request.entityType == 'SALES_INVOICE') {
@@ -874,9 +876,7 @@ void main() {
         );
 
         failInvoice = false;
-        await db
-            .update(db.syncOutbox)
-            .write(const SyncOutboxCompanion(retryCount: Value(0)));
+        retryNow = retryNow.add(const Duration(seconds: 10));
         await processor.processPending();
 
         expect(pushedTypes, [

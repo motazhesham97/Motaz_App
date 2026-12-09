@@ -18,6 +18,7 @@ class SyncOutbox extends Table {
   IntColumn get status =>
       intEnum<SyncOutboxStatus>().withDefault(const Constant(0))();
   DateTimeColumn get createdAt => dateTime()();
+  DateTimeColumn get nextAttemptAt => dateTime().nullable()();
 
   @override
   Set<Column> get primaryKey => {id};

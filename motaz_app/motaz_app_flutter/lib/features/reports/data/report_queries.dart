@@ -6,12 +6,50 @@ import '../../../core/database/enums/party_account.dart';
 import '../../../core/database/enums/record_status.dart';
 import '../../../core/utils/date_range.dart';
 import 'report_models.dart';
+import 'sold_products_report.dart';
 import '../../profit_distribution/data/profit_engine.dart';
 
 class ReportQueries {
   ReportQueries(this._db);
 
   final AppDatabase _db;
+
+  Future<SoldProductsReportData> getSoldProductsReport(DateRange range) async {
+    final rows = await _db
+        .customSelect(
+          '''
+SELECT c.id AS client_id, c.display_name AS client_name,
+       p.id AS product_id, p.name AS product_name, SUM(l.quantity) AS quantity
+FROM sales_invoice_lines l
+JOIN sales_invoices i ON i.id = l.invoice_id
+JOIN clients c ON c.id = i.client_id
+JOIN products p ON p.id = l.product_id
+WHERE i.status = ? AND i.invoice_date >= ? AND i.invoice_date < ?
+GROUP BY c.id, c.display_name, p.id, p.name
+ORDER BY c.display_name COLLATE NOCASE, c.id, p.name COLLATE NOCASE, p.id
+''',
+          variables: [
+            Variable(RecordStatus.ACTIVE.index),
+            Variable<DateTime>(range.start),
+            Variable<DateTime>(range.end),
+          ],
+        )
+        .get();
+    return SoldProductsReportData(
+      range: range,
+      rows: rows
+          .map(
+            (row) => SoldProductRow(
+              clientId: row.read<String>('client_id'),
+              clientName: row.read<String>('client_name'),
+              productId: row.read<String>('product_id'),
+              productName: row.read<String>('product_name'),
+              quantity: row.read<int>('quantity'),
+            ),
+          )
+          .toList(),
+    );
+  }
 
   Future<SalesReportSummary> getSalesReport(DateRange range) async {
     final invoiceRows = await _db

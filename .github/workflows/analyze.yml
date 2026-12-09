@@ -21,6 +21,10 @@ jobs:
         working-directory: motaz_app
         run: flutter pub get
 
+      - name: Generate local database code
+        working-directory: motaz_app/motaz_app_flutter
+        run: dart run build_runner build --build-filter=lib/core/database/app_database.g.dart
+
       - name: Analyze Dart packages
         working-directory: motaz_app
         run: dart analyze motaz_app_client motaz_app_server

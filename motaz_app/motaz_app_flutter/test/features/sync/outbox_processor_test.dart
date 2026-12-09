@@ -86,6 +86,63 @@ void main() {
 
   group('OutboxProcessor failure behavior', () {
     test(
+      'acknowledging an older upload keeps a newer local edit pending',
+      () async {
+        var calls = 0;
+        final processor = OutboxProcessor(
+          db: db,
+          serverClient: server.Client('http://127.0.0.1:1/'),
+          pushOverride: (request) async {
+            if (++calls == 1) {
+              await (db.update(
+                db.products,
+              )..where((t) => t.id.equals(_productId))).write(
+                const ProductsCompanion(
+                  name: Value('New local edit'),
+                  rowVersion: Value(2),
+                ),
+              );
+              await db
+                  .into(db.syncOutbox)
+                  .insert(
+                    SyncOutboxCompanion.insert(
+                      id: _latestUpdateOutboxId,
+                      entityType: ParentEntityType.PRODUCT,
+                      entityId: _productId,
+                      operation: AuditOperation.UPDATE,
+                      payload: jsonEncode({
+                        'id': _productId,
+                        'name': 'New local edit',
+                      }),
+                      rowVersion: 1,
+                      deviceId: _deviceId,
+                      createdAt: _now,
+                    ),
+                  );
+              return server.PushResponse(success: true, newRowVersion: 2);
+            }
+            expect(request.rowVersion, 2);
+            return server.PushResponse(success: true, newRowVersion: 3);
+          },
+        );
+        await processor.processPending();
+        final edited = await db.select(db.products).getSingle();
+        expect(edited.name, 'New local edit');
+        expect(edited.syncStatus, SyncStatus.PENDING);
+        final update = await (db.select(
+          db.syncOutbox,
+        )..where((t) => t.id.equals(_latestUpdateOutboxId))).getSingle();
+        expect(update.status, SyncOutboxStatus.PENDING);
+        expect(update.rowVersion, 2);
+        await processor.processPending();
+        expect(calls, 2);
+        expect(
+          (await db.select(db.products).getSingle()).syncStatus,
+          SyncStatus.SYNCED,
+        );
+      },
+    );
+    test(
       'keeps local entity pending when server rejects push as unauthenticated',
       () async {
         final processor = OutboxProcessor(

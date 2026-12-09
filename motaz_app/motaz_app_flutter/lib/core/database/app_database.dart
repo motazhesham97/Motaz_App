@@ -27,6 +27,7 @@ import 'tables/party_adjustments.dart';
 import 'tables/beneficiaries.dart';
 import 'tables/free_samples.dart';
 import 'tables/free_sample_lines.dart';
+import 'tables/follow_up_task_states.dart';
 
 part 'app_database.g.dart';
 
@@ -53,6 +54,7 @@ part 'app_database.g.dart';
     Beneficiaries,
     FreeSamples,
     FreeSampleLines,
+    FollowUpTaskStates,
   ],
 )
 class AppDatabase extends _$AppDatabase {
@@ -63,7 +65,7 @@ class AppDatabase extends _$AppDatabase {
   }
 
   @override
-  int get schemaVersion => 13;
+  int get schemaVersion => 14;
 
   @override
   MigrationStrategy get migration {
@@ -83,6 +85,10 @@ class AppDatabase extends _$AppDatabase {
           await dbFile.copy(backupFile.path);
         }
         try {
+          if (from < 14) {
+            await m.createTable(followUpTaskStates);
+            await m.addColumn(syncOutbox, syncOutbox.nextAttemptAt);
+          }
           if (from < 2) {
             await m.createTable(products);
             await m.createTable(clients);
@@ -320,7 +326,39 @@ FROM clients;
           rethrow;
         }
       },
+      beforeOpen: (_) async {
+        await customStatement('''
+CREATE TABLE IF NOT EXISTS local_table_revisions (
+  table_name TEXT PRIMARY KEY, revision INTEGER NOT NULL
+)
+''');
+        // Background engines use separate Drift connections. Track only actual
+        // managed-table writes, not network checks or sync-lease heartbeats.
+        for (final table in allTables) {
+          final name = table.actualTableName;
+          for (final operation in ['INSERT', 'UPDATE', 'DELETE']) {
+            await customStatement('''
+CREATE TRIGGER IF NOT EXISTS local_revision_${name}_${operation.toLowerCase()}
+AFTER $operation ON "$name"
+BEGIN
+  INSERT INTO local_table_revisions(table_name, revision) VALUES('$name', 1)
+  ON CONFLICT(table_name) DO UPDATE SET revision = revision + 1;
+END
+''');
+          }
+        }
+      },
     );
+  }
+
+  Future<Map<String, int>> tableRevisions() async {
+    final rows = await customSelect(
+      'SELECT table_name, revision FROM local_table_revisions',
+    ).get();
+    return {
+      for (final row in rows)
+        row.read<String>('table_name'): row.read<int>('revision'),
+    };
   }
 }
 
@@ -377,6 +415,8 @@ LazyDatabase _openConnection() {
       file,
       setup: (rawDb) {
         rawDb.execute('PRAGMA foreign_keys = ON');
+        rawDb.execute('PRAGMA busy_timeout = 5000');
+        rawDb.execute('PRAGMA journal_mode = WAL');
       },
     );
   });

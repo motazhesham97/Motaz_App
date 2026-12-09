@@ -99,6 +99,63 @@ void main() {
 
   group('ReportQueries invoice discounts', () {
     test(
+      'sold products aggregate each client/product and product totals across the whole period',
+      () async {
+        const secondClient = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a99';
+        await db
+            .into(db.clients)
+            .insert(
+              ClientsCompanion(
+                id: const Value(secondClient),
+                displayName: const Value('Second Client'),
+                createdAt: Value(_now),
+                updatedAt: Value(_now),
+                deviceId: const Value(_deviceId),
+              ),
+            );
+        Future<void> invoice(String client, DateTime date, int quantity) =>
+            InvoiceRepository(db).create(
+              clientId: client,
+              invoiceDate: date,
+              discount: 0,
+              note: '',
+              lines: [
+                SalesInvoiceLinesCompanion(
+                  productId: const Value(_productId),
+                  quantity: Value(quantity),
+                  unitPrice: const Value(100),
+                ),
+              ],
+              paidAmount: 0,
+              deviceId: _deviceId,
+            );
+        await invoice(_clientId, DateTime(2026, 1, 31, 23, 59), 2);
+        await invoice(secondClient, DateTime(2026, 1), 3);
+        await invoice(secondClient, DateTime(2026, 2), 99);
+        final data = await reports.getSoldProductsReport(_januaryRange);
+        expect(data.rows.length, 2);
+        expect(data.rows.map((row) => row.quantity), everyElement(3));
+        expect(data.productTotals.single.quantity, 6);
+        expect(data.totalQuantity, 6);
+        expect(data.periodLabel, 'من 2026-01-01 إلى 2026-01-31');
+      },
+    );
+    test('sold products exclude voided invoices and empty periods', () async {
+      final empty = await reports.getSoldProductsReport(
+        DateRange.custom(DateTime(2026, 2), DateTime(2026, 3)),
+      );
+      expect(empty.rows, isEmpty);
+      await db
+          .update(db.salesInvoices)
+          .write(
+            const SalesInvoicesCompanion(status: Value(RecordStatus.VOIDED)),
+          );
+      final data = await reports.getSoldProductsReport(_januaryRange);
+      expect(data.rows, isEmpty);
+      expect(data.productTotals, isEmpty);
+      expect(data.totalQuantity, 0);
+    });
+    test(
       'today dashboard sales do not subtract an already applied discount',
       () async {
         await db

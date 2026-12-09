@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:math';
 
 import 'package:drift/drift.dart';
 import 'package:motaz_app_client/motaz_app_client.dart' as server;
@@ -7,6 +6,7 @@ import 'package:motaz_app_client/motaz_app_client.dart' as server;
 import '../../../core/database/app_database.dart' hide Client;
 import '../../../core/database/enums/enums.dart';
 import '../../../core/logging/app_logger.dart';
+import '../domain/sync_failure.dart';
 
 typedef PushRequestHandler =
     Future<server.PushResponse> Function(
@@ -18,13 +18,19 @@ class OutboxProcessor {
     required AppDatabase db,
     required server.Client serverClient,
     PushRequestHandler? pushOverride,
+    DateTime Function()? now,
+    Future<bool> Function()? canProcess,
   }) : _db = db,
        _serverClient = serverClient,
-       _pushOverride = pushOverride;
+       _pushOverride = pushOverride,
+       _now = now ?? DateTime.now,
+       _canProcess = canProcess;
 
   final AppDatabase _db;
   final server.Client _serverClient;
   final PushRequestHandler? _pushOverride;
+  final DateTime Function() _now;
+  final Future<bool> Function()? _canProcess;
   static const int maxRetryCount = 5;
 
   Future<void> processPending() async {
@@ -67,6 +73,7 @@ class OutboxProcessor {
       return a.id.compareTo(b.id);
     });
     for (final entry in pending) {
+      if (_canProcess != null && !await _canProcess()) break;
       await _processEntry(entry);
     }
   }
@@ -209,12 +216,9 @@ class OutboxProcessor {
   }
 
   Future<void> _processEntry(SyncOutboxData entry) async {
-    final now = DateTime.now();
-    if (entry.retryCount > 0) {
-      final nextRetryAt = entry.createdAt.add(
-        _computeCumulativeDelay(entry.retryCount),
-      );
-      if (now.isBefore(nextRetryAt)) return;
+    final nextRetryAt = entry.nextAttemptAt;
+    if (nextRetryAt != null && _now().isBefore(nextRetryAt)) {
+      return;
     }
     if (await _hasBlockingDependency(entry)) return;
 
@@ -253,33 +257,72 @@ class OutboxProcessor {
       final response = await (_pushOverride ?? _serverClient.sync.push)(
         request,
       );
+      if (_canProcess != null && !await _canProcess()) return;
 
       if (response.success) {
-        await _markCompleted(entry);
-        await _updateEntitySyncStatus(
-          entityType.name,
-          entry.entityId,
-          SyncStatus.SYNCED,
-          rowVersion: response.newRowVersion,
-        );
+        await _db.transaction(() async {
+          await _markCompleted(entry);
+          final newer =
+              await (_db.select(_db.syncOutbox)..where(
+                    (t) =>
+                        t.entityType.equals(entityType.index) &
+                        t.entityId.equals(entry.entityId) &
+                        t.status.equals(SyncOutboxStatus.PENDING.index),
+                  ))
+                  .get();
+          if (newer.isNotEmpty) {
+            if (response.newRowVersion case final version?) {
+              await (_db.update(_db.syncOutbox)..where(
+                    (t) =>
+                        t.entityType.equals(entityType.index) &
+                        t.entityId.equals(entry.entityId) &
+                        t.status.equals(SyncOutboxStatus.PENDING.index) &
+                        t.rowVersion.isSmallerOrEqualValue(entry.rowVersion),
+                  ))
+                  .write(SyncOutboxCompanion(rowVersion: Value(version)));
+            }
+            await _updateEntitySyncStatus(
+              entityType.name,
+              entry.entityId,
+              SyncStatus.PENDING,
+            );
+          } else {
+            await _updateEntitySyncStatus(
+              entityType.name,
+              entry.entityId,
+              SyncStatus.SYNCED,
+              rowVersion: response.newRowVersion,
+            );
+          }
+          await _db.customStatement(
+            'CREATE TABLE IF NOT EXISTS local_sync_runtime(key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+          );
+          await _db.customStatement(
+            'INSERT INTO local_sync_runtime(key, value) VALUES(?, ?) '
+            'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+            ['upload', _now().toIso8601String()],
+          );
+        });
       } else if (response.conflictId != null) {
         AppLogger.database.warning(
           'Push conflict for ${entityType.name} ${entry.entityId}: '
           '${response.conflictId}',
         );
-        await _markCompleted(entry);
-        await _updateEntitySyncStatus(
-          entityType.name,
-          entry.entityId,
-          SyncStatus.CONFLICT,
-        );
+        await _db.transaction(() async {
+          await _markCompleted(entry);
+          await _updateEntitySyncStatus(
+            entityType.name,
+            entry.entityId,
+            SyncStatus.CONFLICT,
+          );
+        });
       } else {
         AppLogger.database.warning(
           'Push rejected for ${entry.id}: ${response.errorCode ?? 'unknown'} '
           '${response.errorMessage ?? ''}',
         );
         final isPermanent = _isPermanentError(response.errorCode);
-        if (isPermanent || entry.retryCount >= maxRetryCount) {
+        if (isPermanent) {
           await (_db.update(
             _db.syncOutbox,
           )..where((t) => t.id.equals(entry.id))).write(
@@ -294,6 +337,9 @@ class OutboxProcessor {
             SyncOutboxCompanion(
               status: Value(SyncOutboxStatus.PENDING),
               retryCount: Value(entry.retryCount + 1),
+              nextAttemptAt: Value(
+                _now().add(syncRetryDelay(entry.retryCount)),
+              ),
             ),
           );
         }
@@ -304,7 +350,7 @@ class OutboxProcessor {
         '(${entry.entityType.name}/${entry.operation.name}, '
         'entity=${entry.entityId}): $e',
       );
-      if (entry.retryCount >= maxRetryCount) {
+      if (!isTransientSyncFailure(e) && entry.retryCount >= maxRetryCount) {
         await (_db.update(
           _db.syncOutbox,
         )..where((t) => t.id.equals(entry.id))).write(
@@ -319,6 +365,7 @@ class OutboxProcessor {
           SyncOutboxCompanion(
             status: Value(SyncOutboxStatus.PENDING),
             retryCount: Value(entry.retryCount + 1),
+            nextAttemptAt: Value(_now().add(syncRetryDelay(entry.retryCount))),
           ),
         );
       }
@@ -561,7 +608,7 @@ class OutboxProcessor {
 
   Future<void> retryFailed() async {
     await _db.customStatement(
-      'UPDATE sync_outbox SET status = ?, retry_count = 0 WHERE status IN (?, ?, ?)',
+      'UPDATE sync_outbox SET status = ?, retry_count = 0, next_attempt_at = NULL WHERE status IN (?, ?, ?)',
       [
         SyncOutboxStatus.PENDING.index,
         SyncOutboxStatus.PENDING.index,
@@ -571,14 +618,32 @@ class OutboxProcessor {
     );
   }
 
-  Duration _computeCumulativeDelay(int retryCount) {
-    var totalSeconds = 0;
-    for (var i = 1; i <= retryCount; i++) {
-      totalSeconds += pow(2, i).toInt();
+  Future<void> recoverInterrupted() async {
+    await (_db.update(
+      _db.syncOutbox,
+    )..where((t) => t.status.equals(SyncOutboxStatus.IN_PROGRESS.index))).write(
+      const SyncOutboxCompanion(
+        status: Value(SyncOutboxStatus.PENDING),
+        nextAttemptAt: Value(null),
+      ),
+    );
+  }
+
+  Future<Duration?> nextRetryDelay() async {
+    final rows = await (_db.select(
+      _db.syncOutbox,
+    )..where((t) => t.status.equals(SyncOutboxStatus.PENDING.index))).get();
+    DateTime? earliest;
+    for (final row in rows) {
+      if (await _hasBlockingDependency(row)) continue;
+      final due = row.nextAttemptAt ?? _now();
+      if (earliest == null || due.isBefore(earliest)) earliest = due;
     }
-    final jitterFactor = 0.8 + Random().nextDouble() * 0.4;
-    final seconds = (totalSeconds * jitterFactor).round();
-    return Duration(seconds: seconds.clamp(1, 32));
+    if (earliest == null) return null;
+    final delay = earliest.difference(_now());
+    return delay < const Duration(seconds: 10)
+        ? const Duration(seconds: 10)
+        : delay;
   }
 
   bool _isPermanentError(String? errorCode) {
@@ -603,6 +668,7 @@ class OutboxProcessor {
         'UPDATE "$tableName" SET "sync_status" = ? WHERE "id" = ?',
         [syncStatus.index, entityId],
       );
+      _db.notifyUpdates({TableUpdate(tableName)});
       return;
     }
     await _db.customStatement(
@@ -610,6 +676,7 @@ class OutboxProcessor {
       'WHERE "id" = ?',
       [syncStatus.index, rowVersion, entityId],
     );
+    _db.notifyUpdates({TableUpdate(tableName)});
   }
 
   Future<void> _markCompleted(SyncOutboxData entry) async {

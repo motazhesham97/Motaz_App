@@ -31,6 +31,16 @@ class MainActivity : FlutterActivity() {
             notificationChannel
         ).setMethodCallHandler { call, result ->
             when (call.method) {
+                "dial" -> {
+                    val phone = call.argument<String>("phone")?.trim().orEmpty()
+                    val intent = Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", phone, null))
+                    try {
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (error: android.content.ActivityNotFoundException) {
+                        result.success(false)
+                    }
+                }
                 "initialize" -> {
                     createFollowUpNotificationChannel()
                     requestNotificationPermissionIfNeeded()

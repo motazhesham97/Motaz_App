@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
@@ -62,15 +63,8 @@ class LocalDatabaseBackupService {
   }
 
   Future<String?> exportDatabase() async {
-    await _db.customStatement('PRAGMA wal_checkpoint(TRUNCATE)');
-
-    final source = await _databaseFile();
-    if (!await source.exists()) {
-      throw StateError('ملف قاعدة البيانات المحلية غير موجود');
-    }
-
     final fileName = _backupFileName(DateTime.now());
-    final bytes = await source.readAsBytes();
+    final bytes = await createSnapshotBytes();
 
     if (Platform.isAndroid || Platform.isIOS) {
       return AppExportDirectories.saveBackupBytes(
@@ -94,6 +88,18 @@ class LocalDatabaseBackupService {
     await target.parent.create(recursive: true);
     await target.writeAsBytes(bytes, flush: true);
     return target.path;
+  }
+
+  Future<Uint8List> createSnapshotBytes() async {
+    final directory = await Directory.systemTemp.createTemp('fastika-backup-');
+    try {
+      final snapshot = File(p.join(directory.path, _databaseFileName));
+      // SQLite takes a consistent snapshot, including committed WAL changes.
+      await _db.customStatement('VACUUM INTO ?', [snapshot.path]);
+      return await snapshot.readAsBytes();
+    } finally {
+      await directory.delete(recursive: true);
+    }
   }
 
   Future<ImportDatabaseResult> importDatabase() async {

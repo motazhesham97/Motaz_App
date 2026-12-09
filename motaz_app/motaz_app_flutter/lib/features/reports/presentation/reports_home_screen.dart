@@ -36,6 +36,13 @@ class ReportsHomeScreen extends StatelessWidget {
           ),
           SizedBox(height: 12),
           _ReportTile(
+            title: 'المنتجات المباعة',
+            subtitle: 'العملاء والمنتجات والكميات',
+            icon: Icons.inventory_2_outlined,
+            route: '/reports/sold-products',
+          ),
+          SizedBox(height: 12),
+          _ReportTile(
             title: 'التقرير النهائي',
             subtitle:
                 'حصر شهري للتكلفة والمبيعات والأرباح والسلف والسحبيات مع تصدير PDF مباشر.',

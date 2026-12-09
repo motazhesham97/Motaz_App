@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import '../../../core/utils/date_range.dart';
 import '../../free_samples/data/free_sample_repository.dart';
 import '../data/report_models.dart';
+import '../data/sold_products_report.dart';
+import 'pdf_templates/sold_products_report_pdf.dart';
 import 'pdf_styles.dart';
 import 'pdf_worker.dart';
 import 'pdf_templates/client_product_sales_report_pdf.dart';
@@ -22,6 +24,7 @@ enum PdfReportKind {
   receivables,
   products,
   freeSamples,
+  soldProducts,
 }
 
 class PdfReportRequest {
@@ -69,6 +72,9 @@ class ReportPdfRenderer {
         (request.data as ClientProductSalesReportData).rows.length,
       PdfReportKind.freeSamples =>
         (request.data as List<FreeSampleSummary>).length,
+      PdfReportKind.soldProducts =>
+        (request.data as SoldProductsReportData).rows.length +
+            (request.data as SoldProductsReportData).productTotals.length,
     };
     if (count > 5000) {
       throw StateError('Report exceeds 5000 rows; choose a shorter date range');
@@ -103,6 +109,10 @@ class ReportPdfRenderer {
         styles,
         rows: request.data as List<FreeSampleSummary>,
         filterLabel: request.filterLabel,
+      ),
+      PdfReportKind.soldProducts => SoldProductsReportPdf.generate(
+        styles,
+        request.data as SoldProductsReportData,
       ),
     };
     final bytes = await document.save();

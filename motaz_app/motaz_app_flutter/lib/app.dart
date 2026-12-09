@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,8 +5,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/app_identity.dart';
 import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
-import 'features/follow_up/application/follow_up_notification_service.dart';
-import 'features/follow_up/application/follow_up_providers.dart';
 import 'features/sync/application/server_database_binding_service.dart';
 import 'features/sync/application/sync_providers.dart';
 import 'features/sync/domain/sync_state.dart';
@@ -20,11 +16,6 @@ class FastikaApp extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final router = ref.watch(appRouterProvider);
     final backButtonDispatcher = ref.watch(appBackButtonDispatcherProvider);
-    ref.listen(followUpTasksProvider, (_, next) {
-      final tasks = next.asData?.value;
-      if (tasks == null || tasks.isEmpty) return;
-      unawaited(FollowUpNotificationService.notifyForTasks(tasks));
-    });
 
     return MaterialApp.router(
       title: AppIdentity.displayName,

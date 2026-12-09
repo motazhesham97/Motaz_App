@@ -11,6 +11,7 @@ import '../../../core/server/local_server_launcher.dart';
 import '../../profit_distribution/application/profit_providers.dart';
 import '../domain/sync_state.dart';
 import 'sync_coordinator.dart';
+import '../../../core/background/background_tasks.dart';
 
 final syncCoordinatorProvider = Provider<SyncCoordinator>((ref) {
   final db = ref.watch(appDatabaseProvider);
@@ -25,7 +26,7 @@ final syncCoordinatorProvider = Provider<SyncCoordinator>((ref) {
     next.whenData((status) {
       connectivityController.add(status);
     });
-  });
+  }, fireImmediately: true);
 
   final coordinator = SyncCoordinator(
     db: db,
@@ -35,6 +36,7 @@ final syncCoordinatorProvider = Provider<SyncCoordinator>((ref) {
     connectivityStream: connectivityController.stream,
     localServerLauncher: localServerLauncher,
     sessionManager: sessionManager,
+    requestBackgroundSync: BackgroundTasks.requestSync,
   );
 
   ref.onDispose(() {
@@ -44,9 +46,10 @@ final syncCoordinatorProvider = Provider<SyncCoordinator>((ref) {
   return coordinator;
 });
 
-final syncStateProvider = StreamProvider<SyncState>((ref) {
+final syncStateProvider = StreamProvider<SyncState>((ref) async* {
   final coordinator = ref.watch(syncCoordinatorProvider);
-  return coordinator.stateStream;
+  yield coordinator.currentState;
+  yield* coordinator.stateStream;
 });
 
 final pendingCountProvider = StreamProvider<int>((ref) {

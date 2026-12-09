@@ -6,7 +6,20 @@ import '../data/party_adjustment_repository.dart';
 import '../data/party_balance_calculator.dart';
 import '../data/party_balance_transaction.dart';
 
+final partyBalanceChangesProvider = StreamProvider<int>((ref) {
+  final db = ref.watch(appDatabaseProvider);
+  var revision = 0;
+  return db
+      .customSelect(
+        'SELECT 1',
+        readsFrom: {db.monthlyDistributions, db.expenses, db.partyAdjustments},
+      )
+      .watch()
+      .map((_) => revision++);
+});
+
 final partyBalanceCalculatorProvider = Provider<PartyBalanceCalculator>((ref) {
+  ref.watch(partyBalanceChangesProvider);
   return PartyBalanceCalculator(ref.watch(appDatabaseProvider));
 });
 

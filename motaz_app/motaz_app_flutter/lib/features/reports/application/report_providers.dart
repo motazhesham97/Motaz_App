@@ -6,6 +6,7 @@ import '../data/client_reports_queries.dart';
 import '../data/client_statement_queries.dart';
 import '../data/report_models.dart';
 import '../data/report_queries.dart';
+import '../data/sold_products_report.dart';
 import '../../profit_distribution/application/profit_providers.dart';
 
 final reportQueriesProvider = Provider<ReportQueries>((ref) {
@@ -16,6 +17,31 @@ final reportQueriesProvider = Provider<ReportQueries>((ref) {
 final salesReportProvider =
     FutureProvider.family<SalesReportSummary, DateRange>((ref, range) {
       return ref.watch(reportQueriesProvider).getSalesReport(range);
+    });
+
+final soldProductsChangesProvider = StreamProvider<int>((ref) {
+  final db = ref.watch(appDatabaseProvider);
+  var revision = 0;
+  return db
+      .customSelect(
+        'SELECT 1',
+        readsFrom: {
+          db.salesInvoices,
+          db.salesInvoiceLines,
+          db.clients,
+          db.products,
+        },
+      )
+      .watch()
+      .map((_) => revision++);
+});
+
+final soldProductsReportProvider =
+    FutureProvider.family<SoldProductsReportData, DateRange>((ref, range) {
+      ref.watch(soldProductsChangesProvider);
+      return ReportQueries(
+        ref.watch(appDatabaseProvider),
+      ).getSoldProductsReport(range);
     });
 
 final profitReportProvider = FutureProvider.family<ProfitReportData, DateRange>(
