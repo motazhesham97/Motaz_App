@@ -4,6 +4,7 @@ import 'package:serverpod/serverpod.dart';
 import 'package:serverpod_auth_idp_server/core.dart';
 import 'package:serverpod_auth_idp_server/providers/email.dart';
 
+import 'src/auth/sync_session_config.dart';
 import 'src/generated/endpoints.dart';
 import 'src/generated/protocol.dart';
 import 'src/web/routes/app_config_route.dart';
@@ -17,11 +18,13 @@ void run(List<String> args) async {
   // Initialize authentication services for the server.
   // Token managers will be used to validate and issue authentication keys,
   // and the identity providers will be the authentication options available for users.
+  final sessionPepper =
+      Platform.environment['SERVERPOD_SERVER_SIDE_SESSION_KEY_HASH_PEPPER'];
   pod.initializeAuthServices(
-    tokenManagerBuilders: [
-      // Use JWT for authentication keys towards the server.
-      JwtConfigFromPasswords(),
-    ],
+    tokenManagerBuilders: syncSessionManagers(
+      sessionPepper: sessionPepper,
+      jwt: JwtConfigFromPasswords(),
+    ),
     identityProviderBuilders: [
       // Configure the email identity provider for email/password authentication.
       EmailIdpConfigFromPasswords(

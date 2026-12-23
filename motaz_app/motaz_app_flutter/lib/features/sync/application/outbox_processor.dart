@@ -33,7 +33,7 @@ class OutboxProcessor {
   final Future<bool> Function()? _canProcess;
   static const int maxRetryCount = 5;
 
-  Future<void> processPending() async {
+  Future<Object?> processPending() async {
     await _clearStaleFailedRows();
     await _reviveRetryableFailedRows();
     await _coalescePendingUpdates();
@@ -74,8 +74,10 @@ class OutboxProcessor {
     });
     for (final entry in pending) {
       if (_canProcess != null && !await _canProcess()) break;
-      await _processEntry(entry);
+      final interruption = await _processEntry(entry);
+      if (interruption != null) return interruption;
     }
+    return null;
   }
 
   Future<void> _coalescePendingUpdates() async {
@@ -215,12 +217,12 @@ class OutboxProcessor {
     return previous is num && amount is num && previous > amount;
   }
 
-  Future<void> _processEntry(SyncOutboxData entry) async {
+  Future<Object?> _processEntry(SyncOutboxData entry) async {
     final nextRetryAt = entry.nextAttemptAt;
     if (nextRetryAt != null && _now().isBefore(nextRetryAt)) {
-      return;
+      return null;
     }
-    if (await _hasBlockingDependency(entry)) return;
+    if (await _hasBlockingDependency(entry)) return null;
 
     await (_db.update(
       _db.syncOutbox,
@@ -235,9 +237,7 @@ class OutboxProcessor {
       final operation = entry.operation;
 
       AppLogger.database.info(
-        'Push attempt ${entityType.name}/${operation.name}: '
-        'outbox=${entry.id}, entity=${entry.entityId}, '
-        'rowVersion=${entry.rowVersion}',
+        'Push attempt: ${entityType.name}/${operation.name}',
       );
 
       final request = server.PushRequest(
@@ -257,7 +257,7 @@ class OutboxProcessor {
       final response = await (_pushOverride ?? _serverClient.sync.push)(
         request,
       );
-      if (_canProcess != null && !await _canProcess()) return;
+      if (_canProcess != null && !await _canProcess()) return null;
 
       if (response.success) {
         await _db.transaction(() async {
@@ -305,8 +305,7 @@ class OutboxProcessor {
         });
       } else if (response.conflictId != null) {
         AppLogger.database.warning(
-          'Push conflict for ${entityType.name} ${entry.entityId}: '
-          '${response.conflictId}',
+          'Push conflict: ${entityType.name}/${operation.name}',
         );
         await _db.transaction(() async {
           await _markCompleted(entry);
@@ -317,11 +316,17 @@ class OutboxProcessor {
           );
         });
       } else {
-        AppLogger.database.warning(
-          'Push rejected for ${entry.id}: ${response.errorCode ?? 'unknown'} '
-          '${response.errorMessage ?? ''}',
-        );
+        if (response.errorCode == 'UNAUTHENTICATED') {
+          throw const server.ServerpodClientException(
+            'Authentication required',
+            401,
+          );
+        }
         final isPermanent = _isPermanentError(response.errorCode);
+        AppLogger.database.warning(
+          'Push rejected: ${entityType.name}/${operation.name} '
+          '(${isPermanent ? 'permanent' : 'retryable'})',
+        );
         if (isPermanent) {
           await (_db.update(
             _db.syncOutbox,
@@ -345,12 +350,20 @@ class OutboxProcessor {
         }
       }
     } catch (e) {
+      if (_canProcess != null && !await _canProcess()) return null;
+      final failure = syncFailureKind(e);
       AppLogger.database.warning(
-        'Push error for ${entry.id} '
-        '(${entry.entityType.name}/${entry.operation.name}, '
-        'entity=${entry.entityId}): $e',
+        'Push error: ${entry.entityType.name}/${entry.operation.name} '
+        '(${failure.name})',
       );
-      if (!isTransientSyncFailure(e) && entry.retryCount >= maxRetryCount) {
+      if (failure == SyncFailureKind.signInRequired ||
+          failure == SyncFailureKind.authUnverified) {
+        await (_db.update(
+          _db.syncOutbox,
+        )..where((t) => t.id.equals(entry.id))).write(
+          const SyncOutboxCompanion(status: Value(SyncOutboxStatus.PENDING)),
+        );
+      } else if (!failure.retryable && entry.retryCount >= maxRetryCount) {
         await (_db.update(
           _db.syncOutbox,
         )..where((t) => t.id.equals(entry.id))).write(
@@ -369,7 +382,9 @@ class OutboxProcessor {
           ),
         );
       }
+      if (interruptsSyncBatch(e)) return e;
     }
+    return null;
   }
 
   Future<bool> _hasBlockingDependency(SyncOutboxData entry) async {
@@ -648,8 +663,7 @@ class OutboxProcessor {
 
   bool _isPermanentError(String? errorCode) {
     if (errorCode == null) return false;
-    return errorCode == 'UNAUTHENTICATED' ||
-        errorCode == 'UNKNOWN_DEVICE' ||
+    return errorCode == 'UNKNOWN_DEVICE' ||
         errorCode == 'VALIDATION_ERROR' ||
         errorCode == 'ENTITY_NOT_FOUND' ||
         errorCode == 'UNSUPPORTED_ENTITY_TYPE';

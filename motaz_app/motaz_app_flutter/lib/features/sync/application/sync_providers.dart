@@ -55,7 +55,12 @@ final syncStateProvider = StreamProvider<SyncState>((ref) async* {
 final pendingCountProvider = StreamProvider<int>((ref) {
   final db = ref.watch(appDatabaseProvider);
   final query = db.select(db.syncOutbox)
-    ..where((t) => t.status.equals(SyncOutboxStatus.PENDING.index));
+    ..where(
+      (t) => t.status.isIn([
+        SyncOutboxStatus.PENDING.index,
+        SyncOutboxStatus.IN_PROGRESS.index,
+      ]),
+    );
   return query.watch().map((rows) => rows.length);
 });
 

@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:serverpod_auth_core_client/serverpod_auth_core_client.dart';
 
+import '../logging/app_logger.dart';
 import 'auth_session_guard.dart';
+import 'local_owner_access.dart';
 export 'auth_session_guard.dart' show AuthSessionTemporarilyUnavailable;
 
 class _SessionOperation {
@@ -11,17 +13,31 @@ class _SessionOperation {
   AuthSuccess? expected;
 }
 
+class AuthSessionRejected implements Exception {
+  const AuthSessionRejected();
+}
+
+class _AuthenticatedRequest {
+  _AuthenticatedRequest(this.revision);
+  final int revision;
+  AuthSuccess? sent;
+  bool recovered = false;
+}
+
 class AppAuthSessionManager extends ClientAuthSessionManager {
   AppAuthSessionManager({
     required super.caller,
     required super.storage,
     AuthSessionGuard? guard,
+    this.localOwner,
   }) : _guard = guard ?? AuthSessionGuard();
 
   final AuthSessionGuard _guard;
+  final LocalOwnerAccess? localOwner;
   final Object _operationKey = Object();
   final Object _skipRefreshKey = Object();
   final Object _logoutHeaderKey = Object();
+  final Object _requestKey = Object();
   int _sessionRevision = 0;
   JwtAuthKeyProvider? _jwtProvider;
 
@@ -29,6 +45,21 @@ class AppAuthSessionManager extends ClientAuthSessionManager {
       Zone.current[_operationKey] as _SessionOperation?;
   bool get _isStale =>
       _operation != null && _operation!.revision != _sessionRevision;
+  _AuthenticatedRequest? get _request =>
+      Zone.current[_requestKey] as _AuthenticatedRequest?;
+
+  Future<T> runRequest<T>(
+    Future<T> Function() action, {
+    required bool authenticated,
+  }) => runZoned(
+    action,
+    zoneValues: {
+      _requestKey: authenticated
+          ? _AuthenticatedRequest(_sessionRevision)
+          : null,
+      if (!authenticated) _skipRefreshKey: true,
+    },
+  );
 
   static bool _sameSession(AuthSuccess? first, AuthSuccess? second) =>
       first?.token == second?.token &&
@@ -51,7 +82,21 @@ class AppAuthSessionManager extends ClientAuthSessionManager {
   }
 
   @override
-  Future<void> restore() => _guard.storage.run(() => super.restore());
+  Future<void> restore() => _guard.storage.run(() async {
+    await super.restore();
+    // SharedPreferencesAuthStorage reloads the shared snapshot on every read.
+    await localOwner?.migrate(authInfo);
+    final saved = authInfo;
+    if (saved != null && localOwner?.accepts(saved) == false) {
+      throw const AuthSessionRejected();
+    }
+  });
+
+  Future<void> saveLogin(AuthSuccess session, String email) =>
+      _guard.storage.run(() async {
+        await updateSignedInUser(session);
+        await localOwner?.grant(session, email);
+      });
 
   Future<T> _withCurrentSession<T>(Future<T> Function() action) {
     final revision = _sessionRevision;
@@ -71,48 +116,112 @@ class AppAuthSessionManager extends ClientAuthSessionManager {
   @override
   Future<String?> get authHeaderValue async {
     final logoutAuth = Zone.current[_logoutHeaderKey];
-    if (logoutAuth is AuthSuccess &&
-        logoutAuth.authStrategy == AuthStrategy.jwt.name) {
+    if (logoutAuth is AuthSuccess) {
       return wrapAsBearerAuthHeaderValue(logoutAuth.token);
     }
-    if (Zone.current[_skipRefreshKey] != true) {
-      final result = await refreshAuthKey();
-      if (result == RefreshAuthKeyResult.failedOther) {
-        throw const AuthSessionTemporarilyUnavailable();
-      }
-      if (result == RefreshAuthKeyResult.failedUnauthorized) {
-        throw const ServerpodClientException('Authentication required', 401);
-      }
+    final request = _request;
+    if (request != null && request.revision != _sessionRevision) {
+      throw const AuthSessionTemporarilyUnavailable();
     }
-    if (authInfo?.authStrategy == AuthStrategy.jwt.name) {
-      return authInfo == null
-          ? null
-          : wrapAsBearerAuthHeaderValue(authInfo!.token);
+    final skipRefresh = Zone.current[_skipRefreshKey] == true;
+    if (!skipRefresh && request != null && request.recovered) {
+      final sent = request.sent;
+      return sent == null ? null : wrapAsBearerAuthHeaderValue(sent.token);
     }
-    return super.authHeaderValue;
+    if (!skipRefresh) {
+      await _withCurrentSession(() async {
+        await _refreshForUse();
+        request?.sent = _operation?.expected ?? authInfo;
+      });
+    }
+    if (_isStale || (request != null && request.revision != _sessionRevision)) {
+      throw const AuthSessionTemporarilyUnavailable();
+    }
+    final session = skipRefresh || request == null ? authInfo : request.sent;
+    return session == null ? null : wrapAsBearerAuthHeaderValue(session.token);
   }
 
   @override
-  Future<RefreshAuthKeyResult> refreshAuthKey({bool force = false}) {
-    Future<RefreshAuthKeyResult> refresh() async {
-      if (_isStale || !await _guard.refresh.isOwner()) {
+  Future<RefreshAuthKeyResult> refreshAuthKey({bool force = false}) async {
+    // The unary SDK calls this after an HTTP 401. Retry with one fresh token
+    // only if it still belongs to the exact session that sent the request.
+    final request = _request;
+    if (Zone.current[_skipRefreshKey] == true) {
+      return RefreshAuthKeyResult.skipped;
+    }
+    if (request == null) {
+      Future<RefreshAuthKeyResult> action() => _refreshForUse(force: force);
+      return _operation == null ? _withCurrentSession(action) : action();
+    }
+    final sent = request.sent;
+    if (request.recovered || sent == null) {
+      return RefreshAuthKeyResult.skipped;
+    }
+    return _withCurrentSession(() async {
+      if (request.revision != _sessionRevision ||
+          !_sameSession(sent, _operation?.expected)) {
         throw const AuthSessionTemporarilyUnavailable();
       }
-      final result = await super.refreshAuthKey(force: force);
-      if (_isStale) {
-        return RefreshAuthKeyResult.skipped;
+      request.recovered = true;
+      if (sent.authStrategy == AuthStrategy.session.name) {
+        await _confirmServerSession();
+        throw const AuthSessionTemporarilyUnavailable();
       }
-      if (result == RefreshAuthKeyResult.failedUnauthorized) {
-        final latest = await storage.get();
-        if (!_sameSession(latest, _operation?.expected)) {
-          await restore();
-          throw const AuthSessionTemporarilyUnavailable();
-        }
+      final result = await _refreshForUse(force: true);
+      if (result == RefreshAuthKeyResult.success) {
+        request.sent = _operation?.expected;
       }
       return result;
-    }
+    });
+  }
 
-    return _operation == null ? _withCurrentSession(refresh) : refresh();
+  Future<RefreshAuthKeyResult> _refreshForUse({bool force = false}) async {
+    if (_isStale || !await _guard.refresh.isOwner()) {
+      throw const AuthSessionTemporarilyUnavailable();
+    }
+    final result = await runZoned(
+      () => super.refreshAuthKey(force: force),
+      zoneValues: {_skipRefreshKey: true},
+    );
+    if (_isStale || result == RefreshAuthKeyResult.failedOther) {
+      throw const AuthSessionTemporarilyUnavailable();
+    }
+    if (result == RefreshAuthKeyResult.failedUnauthorized) {
+      // updateSignedInUser checks the stored session again under its lock.
+      await updateSignedInUser(null);
+      if (_isStale) throw const AuthSessionTemporarilyUnavailable();
+      AppLogger.auth.warning(
+        'Sync refresh credential rejected; local owner access unchanged.',
+      );
+      throw const AuthSessionRejected();
+    }
+    return result;
+  }
+
+  // A protected endpoint's 401 alone does not prove the device was revoked.
+  // Only a negative response from the session status endpoint can clear it.
+  Future<void> _confirmServerSession() async {
+    final active = await runZoned(
+      () => caller.status.isSignedIn(),
+      zoneValues: {_skipRefreshKey: true},
+    );
+    if (active) return;
+    await updateSignedInUser(null);
+    if (_isStale) throw const AuthSessionTemporarilyUnavailable();
+    AppLogger.auth.info('Device session no longer valid on the server.');
+    throw const AuthSessionRejected();
+  }
+
+  Future<bool> _checkAccessToken() async {
+    try {
+      return await runZoned(
+        () => caller.status.isSignedIn(),
+        zoneValues: {_skipRefreshKey: true},
+      );
+    } on ServerpodClientException catch (error) {
+      if (error.statusCode != 401) rethrow;
+      return false;
+    }
   }
 
   @override
@@ -121,20 +230,23 @@ class AppAuthSessionManager extends ClientAuthSessionManager {
       if (!isAuthenticated) {
         return true;
       }
-      final result = await refreshAuthKey();
-      if (_isStale) {
+      try {
+        if (authInfo?.authStrategy == AuthStrategy.session.name) {
+          await _confirmServerSession();
+          return true;
+        }
+        final refreshed = await _refreshForUse();
+        if (await _checkAccessToken()) return true;
+        if (refreshed != RefreshAuthKeyResult.success &&
+            await _refreshForUse(force: true) == RefreshAuthKeyResult.success &&
+            await _checkAccessToken()) {
+          return true;
+        }
+        // Access rejection alone cannot tell us that the refresh token expired.
+        throw const AuthSessionTemporarilyUnavailable();
+      } on AuthSessionRejected {
         return true;
       }
-      if (result == RefreshAuthKeyResult.failedOther) {
-        throw const AuthSessionTemporarilyUnavailable();
-      }
-      if (result == RefreshAuthKeyResult.failedUnauthorized ||
-          !await caller.status.isSignedIn()) {
-        // Rejection is not a user-initiated logout request. Clear only the exact
-        // session checked, without a second request that could revoke a new one.
-        await updateSignedInUser(null);
-      }
-      return true;
     });
     // A caller's timeout must not release the lock while the RPC still runs.
     return timeout == null ? validation : validation.timeout(timeout);
@@ -175,6 +287,7 @@ class AppAuthSessionManager extends ClientAuthSessionManager {
       if (revision != _sessionRevision) {
         return;
       }
+      await localOwner?.revoke();
       await super.restore();
       toRevoke = authInfo;
       await runZoned(

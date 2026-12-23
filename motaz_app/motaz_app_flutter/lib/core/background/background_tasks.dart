@@ -2,7 +2,6 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:device_info_plus/device_info_plus.dart';
-import 'package:motaz_app_client/motaz_app_client.dart' as api;
 import 'package:serverpod_auth_core_client/serverpod_auth_core_client.dart'
     as auth;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,11 +9,13 @@ import 'package:workmanager/workmanager.dart';
 
 import '../auth/app_auth_session_manager.dart';
 import '../auth/auth_session_guard.dart';
+import '../auth/local_owner_access.dart';
 import '../auth/shared_preferences_auth_storage.dart';
 import '../database/app_database.dart';
 import '../database/device_service.dart';
 import '../logging/app_logger.dart';
 import '../server/app_config.dart';
+import '../server/app_server_client.dart';
 import '../server/local_server_launcher.dart';
 import '../connectivity/connectivity_provider.dart';
 import '../../features/follow_up/application/follow_up_notification_service.dart';
@@ -24,6 +25,7 @@ import '../../features/profit_distribution/data/distribution_repository.dart';
 import '../../features/profit_distribution/data/profit_engine.dart';
 import '../../features/returns/data/return_repository.dart';
 import '../../features/sync/application/sync_coordinator.dart';
+import '../../features/sync/domain/sync_failure.dart';
 import '../../features/sync/domain/sync_state.dart';
 
 @pragma('vm:entry-point')
@@ -122,17 +124,19 @@ Future<bool> runBackgroundTask(String task) async {
   }
   await AppLogger.initialize();
   final db = AppDatabase.connect();
-  api.Client? client;
+  AppServerClient? client;
   SyncCoordinator? coordinator;
   try {
     final config = await AppConfig.load();
-    client = api.Client(
+    client = AppServerClient(
       config.effectiveApiUrl,
       connectionTimeout: const Duration(seconds: 30),
     );
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
+    final localOwner = LocalOwnerAccess(prefs);
     final session = AppAuthSessionManager(
+      localOwner: localOwner,
       guard: AuthSessionGuard(database: db),
       caller: auth.Caller(client),
       storage: auth.KeyValueClientAuthSuccessStorage(
@@ -140,12 +144,18 @@ Future<bool> runBackgroundTask(String task) async {
       ),
     );
     client.authKeyProvider = session;
-    await session.restore();
-    if (!session.isAuthenticated) {
+    try {
+      await session.restore();
+    } on AuthSessionRejected {
+      // Never send this device's transactions under another owner's session.
+    }
+    if (!localOwner.active) {
       await FollowUpNotificationService.cancelAll();
       return true;
     }
-    if (task == BackgroundTasks.syncTask) {
+    if (task == BackgroundTasks.syncTask &&
+        session.authInfo != null &&
+        localOwner.accepts(session.authInfo!)) {
       coordinator = SyncCoordinator(
         db: db,
         serverClient: client,
@@ -159,9 +169,11 @@ Future<bool> runBackgroundTask(String task) async {
     }
     final repository = FollowUpRepository(db, ReturnRepository(db));
     final refreshed = await FollowUpReminderService(db, repository).refresh();
+    // Waiting for user action is not a WorkManager retry condition.
     return refreshed &&
         (coordinator == null ||
-            coordinator.currentState.status == SyncPhase.idle);
+            coordinator.currentState.status == SyncPhase.idle ||
+            coordinator.currentState.failure == SyncFailureKind.signInRequired);
   } catch (error, stackTrace) {
     AppLogger.sync.warning(
       'Background task deferred: $task',

@@ -27,9 +27,7 @@ CREATE TABLE IF NOT EXISTS local_sync_lease (
   expires_at INTEGER NOT NULL
 )
 ''');
-    await db.customStatement(
-      'CREATE TABLE IF NOT EXISTS local_sync_runtime(key TEXT PRIMARY KEY, value TEXT NOT NULL)',
-    );
+    await _ensureRuntimeTable();
     final now = _now().millisecondsSinceEpoch;
     await db.customStatement(
       'INSERT INTO local_sync_lease(lease_key, owner, expires_at) VALUES(?, ?, ?) '
@@ -80,23 +78,32 @@ CREATE TABLE IF NOT EXISTS local_sync_lease (
     );
   }
 
-  Future<DateTime?> readCheckpoint(String key) async {
-    await db.customStatement(
-      'CREATE TABLE IF NOT EXISTS local_sync_runtime(key TEXT PRIMARY KEY, value TEXT NOT NULL)',
-    );
-    final row = await db
+  Future<void> _ensureRuntimeTable() => db.customStatement(
+    'CREATE TABLE IF NOT EXISTS local_sync_runtime(key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+  );
+
+  Future<Map<String, String>> readRuntimeValues() async {
+    await _ensureRuntimeTable();
+    final rows = await db
         .customSelect(
-          'SELECT value FROM local_sync_runtime WHERE key = ?',
-          variables: [Variable(key)],
+          'SELECT key, value FROM local_sync_runtime',
         )
-        .getSingleOrNull();
-    return DateTime.tryParse(row?.read<String>('value') ?? '');
+        .get();
+    return {
+      for (final row in rows) row.read<String>('key'): row.read<String>('value'),
+    };
   }
 
-  Future<void> saveCheckpoint(String key, DateTime date) => db.customStatement(
+  Future<DateTime?> readCheckpoint(String key) async =>
+      DateTime.tryParse((await readRuntimeValues())[key] ?? '');
+
+  Future<void> saveCheckpoint(String key, DateTime date) =>
+      saveRuntimeValue(key, date.toIso8601String());
+
+  Future<void> saveRuntimeValue(String key, String value) => db.customStatement(
     'INSERT INTO local_sync_runtime(key, value) VALUES(?, ?) '
     'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-    [key, date.toIso8601String()],
+    [key, value],
   );
 
   Future<void> clearCheckpoints() =>

@@ -9,10 +9,11 @@ import 'package:motaz_app_client/motaz_app_client.dart';
 import '../logging/app_logger.dart';
 import '../server/local_server_launcher.dart';
 import '../server/server_client_provider.dart';
+import 'app_auth_session_manager.dart';
 import 'auth_state.dart';
+import 'local_owner_access.dart';
 
 const _hasAccountKey = 'motaz_has_account';
-const _signedInEmailKey = 'motaz_signed_in_email';
 
 class AuthController extends ChangeNotifier {
   AuthController({
@@ -39,30 +40,40 @@ class AuthController extends ChangeNotifier {
   Future<void> _restoreLocalSession() async {
     final revision = _authRevision;
     final prefs = await SharedPreferences.getInstance();
-    final cachedHasAccount = prefs.getBool(_hasAccountKey) ?? false;
-    final cachedEmail = prefs.getString(_signedInEmailKey)?.trim();
+    final local = LocalOwnerAccess(prefs);
+    var canValidate = false;
     try {
-      // Serverpod 3.4 restore reads local storage only; initialize also uses HTTP.
       await _sessionManager.restore();
-    } catch (error, stackTrace) {
+      final session = _sessionManager.authInfo;
+      if (session != null) {
+        if (_sessionManager is! AppAuthSessionManager ||
+            _sessionManager.localOwner == null) {
+          await local.migrate(session);
+        }
+        canValidate = local.accepts(session);
+      }
+    } catch (error) {
       AppLogger.auth.warning(
-        'Could not restore the locally saved auth session.',
-        error,
-        stackTrace,
+        'Sync session restore failed (${error.runtimeType}).',
       );
     }
     if (!_isCurrentAuthRevision(revision)) return;
 
-    final hasSavedSession = _storedAuthSessionState() == true;
-    if (hasSavedSession && cachedEmail != null && cachedEmail.isNotEmpty) {
-      _state = AuthAuthenticated(cachedEmail);
+    if (local.active) {
+      _state = AuthAuthenticated(local.email!);
+      AppLogger.auth.info('Local owner restored; sync session: $canValidate.');
     } else {
       _state = AuthUnauthenticated(
-        hasAccount: cachedHasAccount || hasSavedSession || cachedEmail != null,
+        hasAccount:
+            (prefs.getBool(_hasAccountKey) ?? false) ||
+            local.email != null ||
+            local.ownerId != null,
       );
     }
     notifyListeners();
-    unawaited(_refreshAuthStateInBackground(prefs, revision));
+    if (canValidate || !local.active) {
+      unawaited(_refreshAuthStateInBackground(prefs, revision));
+    }
   }
 
   bool _isCurrentAuthRevision(int revision) =>
@@ -80,20 +91,6 @@ class AuthController extends ChangeNotifier {
         await _sessionManager.validateAuthentication(
           timeout: const Duration(seconds: 8),
         );
-        if (!_isCurrentAuthRevision(revision)) return;
-
-        // The SDK clears authInfo on confirmed rejection, not on network errors.
-        // Its bool result describes the sign-out request, not session validity.
-        if (_storedAuthSessionState() == false) {
-          await prefs.remove(_signedInEmailKey);
-          if (!_isCurrentAuthRevision(revision)) return;
-          _state = const AuthUnauthenticated(
-            hasAccount: true,
-            errorMessage:
-                'انتهت جلسة الدخول. سجل الدخول مرة واحدة لتفعيل المزامنة.',
-          );
-          notifyListeners();
-        }
         return;
       }
 
@@ -108,12 +105,11 @@ class AuthController extends ChangeNotifier {
         _state = AuthUnauthenticated(hasAccount: hasAccount);
         notifyListeners();
       }
-    } catch (error, stackTrace) {
+    } catch (error) {
       // Connectivity, timeouts and server failures must not revoke local access.
       AppLogger.auth.info(
-        'Background auth check unavailable; retaining local auth state.',
-        error,
-        stackTrace,
+        'Background auth check unavailable; retaining local state '
+        '(${error.runtimeType}).',
       );
     }
   }
@@ -171,35 +167,48 @@ class AuthController extends ChangeNotifier {
     }
   }
 
-  Future<bool> signIn(String email, String password) async {
-    _authRevision++;
+  Future<bool> signIn(
+    String email,
+    String password, {
+    bool syncOnly = false,
+  }) async {
+    final revision = ++_authRevision;
     final normalizedEmail = email.trim();
+    final previous = _state;
 
     try {
+      final prefs = await SharedPreferences.getInstance();
+      final local = LocalOwnerAccess(prefs);
+      if (syncOnly &&
+          (previous is! AuthAuthenticated ||
+              previous.email != normalizedEmail)) {
+        return false;
+      }
       final authSuccess = await _client.emailIdp.login(
         email: normalizedEmail,
         password: password,
       );
+      if (!_isCurrentAuthRevision(revision)) return false;
+      if (syncOnly && !local.accepts(authSuccess)) {
+        AppLogger.auth.warning('Sync login did not match the local owner.');
+        return false;
+      }
 
-      await _storeSignedInSession(authSuccess);
-
-      final prefs = await SharedPreferences.getInstance();
+      final manager = _sessionManager;
+      if (manager is AppAuthSessionManager && manager.localOwner != null) {
+        await manager.saveLogin(authSuccess, normalizedEmail);
+      } else {
+        await manager.updateSignedInUser(authSuccess);
+        await local.grant(authSuccess, normalizedEmail);
+      }
       await prefs.setBool(_hasAccountKey, true);
-      await prefs.setString(_signedInEmailKey, normalizedEmail);
-
-      final signedInEmail =
-          _emailFromAuthSuccess(authSuccess) ??
-          _signedInUserEmail() ??
-          normalizedEmail;
-
-      _state = AuthAuthenticated(signedInEmail);
+      if (!_isCurrentAuthRevision(revision)) return false;
+      _state = AuthAuthenticated(normalizedEmail);
       notifyListeners();
       return true;
-    } catch (error, stackTrace) {
-      AppLogger.auth.warning(
-        'Sign-in failed: $error\n$stackTrace',
-      );
-
+    } catch (error) {
+      AppLogger.auth.warning('Sign-in failed (${error.runtimeType}).');
+      if (syncOnly || !_isCurrentAuthRevision(revision)) return false;
       _state = AuthUnauthenticated(
         hasAccount: true,
         errorMessage: _userFacingError(
@@ -213,21 +222,21 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> signOut() async {
-    _authRevision++;
-    try {
-      await _sessionManager.signOutDevice();
-    } catch (error, stackTrace) {
-      AppLogger.auth.warning(
-        'Sign-out failed: $error\n$stackTrace',
-      );
-    }
-
+    final revision = ++_authRevision;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_hasAccountKey, true);
-    await prefs.remove(_signedInEmailKey);
-
-    await _removeStoredAuthKey();
-
+    if (!_isCurrentAuthRevision(revision)) return;
+    final manager = _sessionManager;
+    if (manager is! AppAuthSessionManager || manager.localOwner == null) {
+      await LocalOwnerAccess(prefs).revoke();
+    }
+    try {
+      await manager.signOutDevice();
+    } catch (error) {
+      AppLogger.auth.warning('Sign-out failed (${error.runtimeType}).');
+      if (!_isCurrentAuthRevision(revision)) return;
+      await LocalOwnerAccess(prefs).revoke();
+    }
+    if (!_isCurrentAuthRevision(revision)) return;
     _state = const AuthUnauthenticated(hasAccount: true);
     notifyListeners();
   }
@@ -244,90 +253,6 @@ class AuthController extends ChangeNotifier {
       AppLogger.auth.info(
         'Local Serverpod was not ready before auth session initialization.',
       );
-    }
-  }
-
-  bool? _storedAuthSessionState() {
-    try {
-      final isAuthenticated = _sessionManager.isAuthenticated;
-      if (isAuthenticated is bool) {
-        return isAuthenticated;
-      }
-      return null;
-    } on NoSuchMethodError {
-      return null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<void> _storeSignedInSession(dynamic authSuccess) async {
-    try {
-      final result = _sessionManager.updateSignedInUser(authSuccess);
-      if (result is Future) {
-        await result;
-      }
-      return;
-    } on NoSuchMethodError {
-      // Older SessionManager API fallback below.
-    }
-
-    final userInfo = authSuccess.userInfo;
-    final keyId = authSuccess.keyId;
-    final key = authSuccess.key;
-
-    if (userInfo == null || keyId == null || key == null) {
-      throw StateError(
-        'Sign-in response missing required session data.',
-      );
-    }
-
-    await _sessionManager.registerSignedInUser(
-      userInfo,
-      keyId,
-      key,
-    );
-  }
-
-  Future<void> _removeStoredAuthKey() async {
-    try {
-      final result = _sessionManager.updateSignedInUser(null);
-      if (result is Future) {
-        await result;
-      }
-    } catch (error, stackTrace) {
-      AppLogger.auth.warning(
-        'Removing auth key failed: $error\n$stackTrace',
-      );
-    }
-  }
-
-  String? _signedInUserEmail() {
-    try {
-      final signedInUser = _sessionManager.signedInUser;
-      final email = signedInUser?.email as String?;
-
-      if (email == null || email.trim().isEmpty) {
-        return null;
-      }
-
-      return email.trim();
-    } catch (_) {
-      return null;
-    }
-  }
-
-  String? _emailFromAuthSuccess(dynamic authSuccess) {
-    try {
-      final email = authSuccess.userInfo?.email as String?;
-
-      if (email == null || email.trim().isEmpty) {
-        return null;
-      }
-
-      return email.trim();
-    } catch (_) {
-      return null;
     }
   }
 

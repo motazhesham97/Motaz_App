@@ -149,10 +149,9 @@ void main() {
         );
         expect(
           (await first.select(first.syncOutbox).getSingle()).status,
-          SyncOutboxStatus.FAILED,
+          SyncOutboxStatus.PENDING,
         );
         authenticated = true;
-        await processor.retryFailed();
         await processor.processPending();
         await processor.processPending();
         expect(cloudRows, hasLength(1));

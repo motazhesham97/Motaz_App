@@ -1,8 +1,9 @@
 import 'dart:async';
 
 import 'package:motaz_app_client/motaz_app_client.dart' as server;
-import 'package:drift/drift.dart' show Value;
+import 'package:drift/drift.dart' show TableUpdate, Value;
 
+import '../../../core/auth/app_auth_session_manager.dart';
 import '../../../core/connectivity/connectivity_provider.dart';
 import '../../../core/database/app_database.dart' hide Client;
 import '../../../core/database/device_service.dart';
@@ -90,12 +91,13 @@ class SyncCoordinator {
   StreamSubscription<List<SyncOutboxData>>? _outboxSubscription;
   bool _disposed = false;
   int _retryAttempt = 0;
+  DateTime? _retryNotBefore;
 
   final _stateController = StreamController<SyncState>.broadcast();
   SyncState _state = const SyncState();
   bool _isRunning = false;
   bool _deviceRegistered = false;
-  bool _authSessionReady = false;
+  int _stateRevision = 0;
   ConnectivityStatus _lastConnectivity = ConnectivityStatus.offline;
   DateTime? _lastSyncAttempt;
   DateTime? _lastFullReconcile;
@@ -104,129 +106,119 @@ class SyncCoordinator {
   SyncState get currentState => _state;
   bool get isOnline => _lastConnectivity == ConnectivityStatus.online;
 
-  Future<void> refreshPersistedState() async {
-    final lastSync = await _lease.readCheckpoint('success');
-    final lastUpload = await _lease.readCheckpoint('upload');
-    if (!_disposed) {
-      _emitState(
-        _state.copyWith(lastSyncedAt: lastSync, lastUploadedAt: lastUpload),
-      );
+  Future<void> refreshPersistedState() => _readPersistedState();
+
+  Future<void> _readPersistedState({bool leaseBusy = false}) async {
+    final revision = _stateRevision;
+    final runtime = await _lease.readRuntimeValues();
+    if (_disposed || revision != _stateRevision) return;
+    final lastSync = DateTime.tryParse(runtime['success'] ?? '');
+    final lastUpload = DateTime.tryParse(runtime['upload'] ?? '');
+    var state = _state.copyWith(
+      lastSyncedAt: lastSync,
+      lastUploadedAt: lastUpload,
+    );
+    if (!_isRunning || leaseBusy) {
+      if (lastSync != _state.lastSyncedAt ||
+          lastUpload != _state.lastUploadedAt) {
+        _db.notifyUpdates({
+          TableUpdate.onTable(_db.syncOutbox),
+          TableUpdate.onTable(_db.localAttachmentStaging),
+          TableUpdate.onTable(_db.conflictLogs),
+        });
+      }
+      final outcome = runtime['cycle_outcome'];
+      if (outcome == 'complete' || (outcome == null && lastSync != null)) {
+        if (lastSync != _state.lastSyncedAt) {
+          _retryAttempt = 0;
+          _retryNotBefore = null;
+        }
+        state = state.copyWith(status: SyncPhase.idle, clearError: true);
+      } else if (outcome == 'pending') {
+        state = state.copyWith(status: SyncPhase.waiting, clearError: true);
+      } else if (ServerDatabaseBindingService.isServerFingerprintChangedMessage(
+        outcome,
+      )) {
+        state = state.copyWith(status: SyncPhase.error, errorMessage: outcome);
+      } else {
+        for (final kind in SyncFailureKind.values) {
+          if (kind.name == outcome) {
+            state = _failureState(state, kind);
+            break;
+          }
+        }
+      }
     }
+    final manager = _sessionManager;
+    if (!_isRunning &&
+        manager is AppAuthSessionManager &&
+        manager.localOwner?.active == true) {
+      final session = manager.authInfo;
+      if (session == null || !manager.localOwner!.accepts(session)) {
+        state = _failureState(state, SyncFailureKind.signInRequired);
+      } else if (state.failure == SyncFailureKind.signInRequired) {
+        _retryNotBefore = null;
+        _lastSyncAttempt = null;
+        state = state.copyWith(status: SyncPhase.waiting, clearError: true);
+      }
+    }
+    _emitState(state);
   }
 
   void _emitState(SyncState newState) {
+    _stateRevision++;
     _state = newState;
     if (!_disposed) _stateController.add(newState);
   }
 
   Future<bool> ensureDeviceRegistered() async {
-    if (_deviceRegistered) return true;
-    final authReady = await _ensureAuthSessionInitialized();
-    if (!authReady) {
-      AppLogger.sync.warning(
-        'Device registration skipped: Authentication required',
-      );
-      return false;
+    if (_deviceRegistered) {
+      // Older sync endpoints can return an empty result for an invalid session.
+      await _serverClient.health.authenticatedPing();
+      return true;
     }
-
     final device = await _deviceService.ensureCurrentDevice();
-    try {
-      final request = server.DeviceRegistrationRequest(
-        deviceId: device.id,
-        deviceCode: device.deviceCode,
-        platform: device.platform.name,
-        deviceName: device.deviceName,
-      );
-      final response = await _serverClient.device.registerDevice(request);
-      if (response.success) {
-        _deviceRegistered = true;
-        AppLogger.sync.info('Device registered: ${device.id}');
-        return true;
-      }
-      AppLogger.sync.warning(
-        'Device registration failed: ${response.errorMessage}',
-      );
-      final errorMessage = response.errorMessage?.toLowerCase() ?? '';
-      if (errorMessage.contains('authentication')) {
-        _authSessionReady = false;
-      }
-      return false;
-    } catch (e) {
-      if (isTransientSyncFailure(e)) rethrow;
-      AppLogger.sync.warning('Device registration error: $e');
-      return false;
+    final request = server.DeviceRegistrationRequest(
+      deviceId: device.id,
+      deviceCode: device.deviceCode,
+      platform: device.platform.name,
+      deviceName: device.deviceName,
+    );
+    final response = await _serverClient.device.registerDevice(request);
+    if (response.success) {
+      _deviceRegistered = true;
+      AppLogger.sync.info('Device registered');
+      return true;
     }
+    if (response.errorMessage == 'Authentication required') {
+      throw const server.ServerpodClientException(
+        'Authentication required',
+        401,
+      );
+    }
+    return false;
   }
 
-  Future<bool> _ensureAuthSessionInitialized() async {
-    if (_authSessionReady) return true;
-
-    try {
-      final result = _sessionManager.restore();
-      if (result is Future) {
-        await result;
+  Future<void> _ensureStoredSession() async {
+    final manager = _sessionManager;
+    if (manager is AppAuthSessionManager) {
+      await manager.restore();
+      if (!manager.isAuthenticated) {
+        AppLogger.sync.info(
+          'No stored sync credential; skipping server calls.',
+        );
+        throw const AuthSessionRejected();
       }
-      _authSessionReady = _hasStoredAuthSession();
-      if (_authSessionReady) {
-        final serverValidated = await _validateServerAuthentication();
-        if (serverValidated != null) {
-          _authSessionReady = serverValidated;
-        }
-      }
-      return _authSessionReady;
-    } on NoSuchMethodError {
-      _authSessionReady = true;
-      return true;
-    } catch (e) {
-      if (isTransientSyncFailure(e)) rethrow;
-      AppLogger.sync.warning(
-        'Auth session initialization before sync failed: $e',
-      );
-      _authSessionReady = false;
-      return false;
-    }
-  }
-
-  Future<bool?> _validateServerAuthentication() async {
-    try {
-      final result = _sessionManager.validateAuthentication();
-      if (result is Future) {
-        await result.timeout(const Duration(seconds: 20));
-        return _hasStoredAuthSession();
-      }
-      return _hasStoredAuthSession();
-    } on NoSuchMethodError {
-      return null;
-    } on TimeoutException catch (e) {
-      AppLogger.sync.warning(
-        'Server auth validation timed out; continuing with stored session: $e',
-      );
-      return null;
-    } catch (e) {
-      if (isTransientSyncFailure(e)) rethrow;
-      AppLogger.sync.warning(
-        'Sync skipped: could not verify server auth session: $e',
-      );
-      return false;
-    }
-  }
-
-  bool _hasStoredAuthSession() {
-    try {
-      final isAuthenticated = _sessionManager.isAuthenticated;
-      if (isAuthenticated is bool) {
-        return isAuthenticated;
-      }
-      return true;
-    } on NoSuchMethodError {
-      return true;
-    } catch (_) {
-      return true;
     }
   }
 
   Future<void> runSyncCycle() async {
     if (_isRunning || _disposed) return;
+    if (_retryNotBefore case final retryAt?
+        when DateTime.now().isBefore(retryAt)) {
+      _scheduleRetry(retryAt.difference(DateTime.now()));
+      return;
+    }
     if (_lastSyncAttempt != null &&
         DateTime.now().difference(_lastSyncAttempt!) <
             const Duration(seconds: 10)) {
@@ -244,16 +236,13 @@ class SyncCoordinator {
       await refreshPersistedState();
       acquired = await _lease.acquire();
       if (!acquired) {
-        _emitState(
-          _state.copyWith(status: SyncPhase.waiting, clearError: true),
-        );
-        _retryTimer?.cancel();
-        _retryTimer = Timer(
-          const Duration(seconds: 5),
-          () => unawaited(runSyncCycle()),
-        );
+        await _readPersistedState(leaseBusy: true);
+        _watchWorkerCompletion();
         return;
       }
+      _lastSyncAttempt = DateTime.now();
+      await _ensureStoredSession();
+      _emitState(_state.copyWith(status: SyncPhase.pulling, clearError: true));
       await _outboxProcessor.recoverInterrupted();
       await (_db.update(
         _db.localAttachmentStaging,
@@ -261,11 +250,12 @@ class SyncCoordinator {
         const LocalAttachmentStagingCompanion(uploadStatus: Value('PENDING')),
       );
       _lastFullReconcile ??= await _lease.readCheckpoint('full_pull');
-      _state = _state.copyWith(
-        lastSyncedAt: await _lease.readCheckpoint('success'),
-      );
       final bindingResult = await _serverDatabaseBinding.validate();
+      if (!await _lease.isOwner()) return;
       if (!bindingResult.allowed) {
+        if (bindingResult.message case final message?) {
+          await _saveCycleOutcome(message);
+        }
         _emitState(
           _state.copyWith(
             status: SyncPhase.error,
@@ -277,22 +267,12 @@ class SyncCoordinator {
 
       final isDeviceRegistered = await ensureDeviceRegistered();
       if (!isDeviceRegistered) {
-        AppLogger.sync.info(
-          'Sync delayed: authentication session is not ready yet.',
-        );
-        _emitState(
-          _state.copyWith(
-            status: SyncPhase.error,
-            errorMessage: 'Authentication required',
-          ),
-        );
-        return;
+        throw StateError('Device registration rejected');
       }
-      _lastSyncAttempt = DateTime.now();
       final device = await _deviceService.ensureCurrentDevice();
       await _pullProcessor.pullPendingConflicts();
       _emitState(_state.copyWith(status: SyncPhase.pushing, clearError: true));
-      await _outboxProcessor.processPending();
+      await _pushPending();
       if (!await _lease.isOwner()) return;
       await refreshPersistedState();
       _emitState(_state.copyWith(status: SyncPhase.pulling, clearError: true));
@@ -309,53 +289,86 @@ class SyncCoordinator {
       );
       if (!await _lease.isOwner()) return;
       _emitState(_state.copyWith(status: SyncPhase.pushing));
-      await _outboxProcessor.processPending();
-      await _attachmentUploader.processPending();
+      await _pushPending();
+      final attachmentInterruption = await _attachmentUploader.processPending();
+      if (attachmentInterruption != null) throw attachmentInterruption;
+      if (!await _lease.isOwner()) return;
       await refreshPersistedState();
       await _pullProcessor.pullPendingConflicts();
       final retryDelay = await _outboxProcessor.nextRetryDelay();
       if (retryDelay != null) {
+        await _saveCycleOutcome('pending');
         _waitAndRetry(delay: retryDelay);
         return;
       }
       _retryAttempt = 0;
-      await _lease.saveCheckpoint('success', DateTime.now());
+      _retryNotBefore = null;
+      _retryTimer?.cancel();
+      final completedAt = DateTime.now();
+      final recorded = await _db.transaction(() async {
+        if (!await _lease.isOwner()) return false;
+        await _lease.saveCheckpoint('success', completedAt);
+        await _lease.saveRuntimeValue('cycle_outcome', 'complete');
+        return true;
+      });
+      if (!recorded) return;
       _emitState(
         _state.copyWith(
           status: SyncPhase.idle,
-          lastSyncedAt: DateTime.now(),
+          lastSyncedAt: completedAt,
           clearError: true,
         ),
       );
     } catch (e) {
-      if (isTransientSyncFailure(e)) {
-        AppLogger.sync.info(
-          'Sync will retry after transient connection loss: $e',
-        );
-        _waitAndRetry();
-        return;
+      final kind = syncFailureKind(e);
+      AppLogger.sync.warning('Sync cycle incomplete (${kind.name})');
+      try {
+        if (acquired) {
+          await _readPersistedState();
+          await _saveCycleOutcome(kind.name);
+        }
+      } catch (error) {
+        AppLogger.sync.warning('Could not record cycle (${error.runtimeType})');
       }
-      AppLogger.sync.warning('Sync cycle error: $e');
-      _emitState(
-        _state.copyWith(
-          status: SyncPhase.error,
-          errorMessage: e.toString(),
-        ),
-      );
+      if (kind.retryable) {
+        _waitAndRetry(failure: kind);
+      } else {
+        _emitState(_failureState(_state, kind));
+      }
     } finally {
-      if (acquired) await _lease.release();
-      _isRunning = false;
+      try {
+        if (acquired) await _lease.release();
+      } finally {
+        _isRunning = false;
+      }
     }
   }
 
+  Future<void> _pushPending() async {
+    final interruption = await _outboxProcessor.processPending();
+    if (interruption != null) throw interruption;
+  }
+
+  Future<void> _saveCycleOutcome(String outcome) => _db.transaction(() async {
+    if (await _lease.isOwner()) {
+      await _lease.saveRuntimeValue('cycle_outcome', outcome);
+    }
+  });
+
+  SyncState _failureState(SyncState state, SyncFailureKind kind) =>
+      state.copyWith(
+        status: kind.retryable ? SyncPhase.waiting : SyncPhase.error,
+        errorMessage: kind.message,
+        failure: kind,
+      );
+
   Future<void> syncNow() async {
     if (!isOnline) {
-      _emitState(
-        _state.copyWith(
-          status: SyncPhase.waiting,
-          clearError: true,
-        ),
-      );
+      if (!_isRunning && _state.status == SyncPhase.idle) {
+        _emitState(
+          _state.copyWith(status: SyncPhase.waiting, clearError: true),
+        );
+      }
       return;
     }
     final serverReady =
@@ -376,16 +389,21 @@ class SyncCoordinator {
 
   Future<void> retryAndSync() async {
     // A different engine may still own an upload; never reset its running row.
-    await _db.customStatement(
-      'UPDATE sync_outbox SET status = ?, retry_count = 0, next_attempt_at = NULL '
-      'WHERE status IN (?, ?)',
-      [
-        SyncOutboxStatus.PENDING.index,
-        SyncOutboxStatus.FAILED.index,
-        SyncOutboxStatus.PENDING.index,
-      ],
-    );
+    await (_db.update(_db.syncOutbox)..where(
+          (row) => row.status.isIn([
+            SyncOutboxStatus.FAILED.index,
+            SyncOutboxStatus.PENDING.index,
+          ]),
+        ))
+        .write(
+          const SyncOutboxCompanion(
+            status: Value(SyncOutboxStatus.PENDING),
+            retryCount: Value(0),
+            nextAttemptAt: Value(null),
+          ),
+        );
     _lastSyncAttempt = null;
+    _retryNotBefore = null;
     await syncNow();
   }
 
@@ -411,23 +429,12 @@ class SyncCoordinator {
       _deviceRegistered = false;
       _lastSyncAttempt = null;
       _lastFullReconcile = null;
-      _emitState(
-        _state.copyWith(
-          status: SyncPhase.idle,
-          clearError: true,
-          pendingCount: 0,
-          failedCount: 0,
-          unresolvedConflictCount: 0,
-        ),
-      );
+      _retryNotBefore = null;
+      _emitState(const SyncState());
     } catch (e) {
-      AppLogger.sync.warning('Local reset for current server failed: $e');
-      _emitState(
-        _state.copyWith(
-          status: SyncPhase.error,
-          errorMessage: e.toString(),
-        ),
-      );
+      final kind = syncFailureKind(e);
+      AppLogger.sync.warning('Local reset failed (${kind.name})');
+      _emitState(_failureState(_state, kind));
       return;
     } finally {
       if (acquired) await _lease.release();
@@ -460,7 +467,13 @@ class SyncCoordinator {
       _debounceTimer?.cancel();
       _periodicTimer?.cancel();
       _retryTimer?.cancel();
-      _emitState(_state.copyWith(status: SyncPhase.waiting, clearError: true));
+      if (!_isRunning &&
+          _state.status == SyncPhase.idle &&
+          _state.lastSyncedAt == null) {
+        _emitState(
+          _state.copyWith(status: SyncPhase.waiting, clearError: true),
+        );
+      }
     }
   }
 
@@ -504,18 +517,51 @@ class SyncCoordinator {
     try {
       await _requestBackgroundSync?.call();
     } catch (error) {
-      AppLogger.sync.warning('Could not schedule background sync: $error');
+      AppLogger.sync.warning(
+        'Could not schedule background sync (${error.runtimeType})',
+      );
     }
   }
 
-  void _waitAndRetry({Duration? delay}) {
-    _emitState(_state.copyWith(status: SyncPhase.waiting, clearError: true));
+  void _waitAndRetry({Duration? delay, SyncFailureKind? failure}) {
+    _emitState(
+      failure == null
+          ? _state.copyWith(status: SyncPhase.waiting, clearError: true)
+          : _failureState(_state, failure),
+    );
     unawaited(_scheduleBackground());
+    final retryDelay = delay ?? syncRetryDelay(_retryAttempt++);
+    _retryNotBefore = DateTime.now().add(retryDelay);
+    _scheduleRetry(retryDelay);
+  }
+
+  void _scheduleRetry(Duration delay) {
     _retryTimer?.cancel();
-    if (!_disposed) {
-      _retryTimer = Timer(delay ?? syncRetryDelay(_retryAttempt++), () {
-        unawaited(_startServerAndSync());
-      });
+    if (_disposed || !isOnline) return;
+    _retryTimer = Timer(delay, () {
+      unawaited(
+        _retryAfterReadingWorker().catchError((Object error) {
+          AppLogger.sync.warning(
+            'Could not resume sync (${error.runtimeType})',
+          );
+          _scheduleRetry(syncRetryDelay(_retryAttempt++));
+        }),
+      );
+    });
+  }
+
+  void _watchWorkerCompletion() => _scheduleRetry(const Duration(seconds: 5));
+
+  Future<void> _retryAfterReadingWorker() async {
+    if (_disposed || _isRunning || !isOnline) return;
+    final previous = _state.lastSyncedAt;
+    await refreshPersistedState();
+    if (_disposed || _isRunning || !isOnline) return;
+    if (_state.status == SyncPhase.idle &&
+        previous != _state.lastSyncedAt &&
+        await _outboxProcessor.nextRetryDelay() == null) {
+      return;
     }
+    await _startServerAndSync();
   }
 }

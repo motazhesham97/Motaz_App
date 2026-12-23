@@ -6,7 +6,9 @@ import '../../../core/auth/auth_state.dart';
 import '../../../core/server/server_client_provider.dart';
 
 class SignInScreen extends ConsumerStatefulWidget {
-  const SignInScreen({super.key});
+  const SignInScreen({super.key, this.syncEmail});
+
+  final String? syncEmail;
 
   @override
   ConsumerState<SignInScreen> createState() => _SignInScreenState();
@@ -14,9 +16,10 @@ class SignInScreen extends ConsumerStatefulWidget {
 
 class _SignInScreenState extends ConsumerState<SignInScreen> {
   final _formKey = GlobalKey<FormState>();
-  final _emailController = TextEditingController();
+  late final _emailController = TextEditingController(text: widget.syncEmail);
   final _passwordController = TextEditingController();
   bool _submitting = false;
+  bool _syncFailed = false;
 
   @override
   void dispose() {
@@ -29,8 +32,10 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
   Widget build(BuildContext context) {
     final authState = ref.watch(authStateProvider);
     final appConfig = ref.watch(appConfigProvider);
+    final syncOnly = widget.syncEmail != null;
 
     return Scaffold(
+      appBar: syncOnly ? AppBar(leading: const CloseButton()) : null,
       resizeToAvoidBottomInset: true,
       body: SafeArea(
         child: LayoutBuilder(
@@ -54,7 +59,9 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                'تسجيل الدخول',
+                                syncOnly
+                                    ? 'تسجيل الدخول للمزامنة'
+                                    : 'تسجيل الدخول',
                                 style: Theme.of(
                                   context,
                                 ).textTheme.headlineSmall,
@@ -62,6 +69,7 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
                               const SizedBox(height: 24),
                               TextFormField(
                                 controller: _emailController,
+                                readOnly: syncOnly,
                                 keyboardType: TextInputType.emailAddress,
                                 decoration: const InputDecoration(
                                   labelText: 'البريد الإلكتروني',
@@ -90,7 +98,15 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
                                   return null;
                                 },
                               ),
-                              if (authState is AuthUnauthenticated &&
+                              if (_syncFailed) ...[
+                                const SizedBox(height: 16),
+                                Text(
+                                  'تعذّر تفعيل المزامنة. تحقق من الاتصال وكلمة المرور. يمكنك الرجوع ومتابعة العمل محليًا.',
+                                  style: TextStyle(
+                                    color: Theme.of(context).colorScheme.error,
+                                  ),
+                                ),
+                              ] else if (authState is AuthUnauthenticated &&
                                   authState.errorMessage != null) ...[
                                 const SizedBox(height: 16),
                                 Text(
@@ -135,15 +151,26 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
 
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
-    setState(() => _submitting = true);
-    await ref
+    setState(() {
+      _submitting = true;
+      _syncFailed = false;
+    });
+    final syncOnly = widget.syncEmail != null;
+    final success = await ref
         .read(authControllerProvider)
         .signIn(
           _emailController.text.trim(),
           _passwordController.text,
+          syncOnly: syncOnly,
         );
-    if (mounted) {
-      setState(() => _submitting = false);
+    if (!mounted) return;
+    if (syncOnly && success) {
+      Navigator.of(context).pop();
+      return;
     }
+    setState(() {
+      _syncFailed = syncOnly && !success;
+      _submitting = false;
+    });
   }
 }

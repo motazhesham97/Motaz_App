@@ -5,6 +5,7 @@ import 'package:motaz_app_client/motaz_app_client.dart' as api;
 import 'package:motaz_app_flutter/core/auth/app_auth_session_manager.dart';
 import 'package:motaz_app_flutter/core/auth/auth_provider.dart';
 import 'package:motaz_app_flutter/core/auth/auth_state.dart';
+import 'package:motaz_app_flutter/core/auth/local_owner_access.dart';
 import 'package:motaz_app_flutter/core/auth/shared_preferences_auth_storage.dart';
 import 'package:serverpod_auth_core_client/serverpod_auth_core_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -99,6 +100,7 @@ class _AuthHarness {
     }
     final client = _AuthBoundaryClient();
     final manager = AppAuthSessionManager(
+      localOwner: LocalOwnerAccess(prefs),
       caller: Caller(client),
       storage: storage,
     );
@@ -275,7 +277,7 @@ void main() {
   );
 
   testWidgets(
-    'requires sign-in only after the SDK confirms the saved session was revoked',
+    'refresh rejection stops sync but preserves local entry on cold restart',
     (tester) async {
       final harness = await _AuthHarness.create();
       addTearDown(() => harness.close(tester));
@@ -286,17 +288,90 @@ void main() {
       harness.client.refresh.completeError(RefreshTokenNotFoundException());
       await tester.pump();
 
-      expect(harness.controller.state, isA<AuthUnauthenticated>());
-      final state = harness.controller.state as AuthUnauthenticated;
-      expect(state.hasAccount, isTrue);
-      expect(state.errorMessage, isNotEmpty);
+      expect(harness.controller.state, isA<AuthAuthenticated>());
       expect(harness.manager.isAuthenticated, isFalse);
       expect(harness.prefs.getString('serverpod_auth_success_key'), isNull);
-      expect(harness.prefs.getString('motaz_signed_in_email'), isNull);
+      expect(harness.prefs.getString('motaz_signed_in_email'), _email);
       expect(harness.prefs.getString('local_data_marker'), 'keep-local-data');
+      final restarted = AuthController(
+        client: harness.client,
+        sessionManager: harness.manager,
+      );
+      addTearDown(restarted.dispose);
+      await restarted.initialize();
+      await tester.pump();
+      expect((restarted.state as AuthAuthenticated).email, _email);
       expect(harness.client.calls, [
         'jwtRefresh.refreshAccessToken',
       ]);
+    },
+  );
+
+  testWidgets(
+    'worker upgrades an old install before rejection and first launch',
+    (tester) async {
+      final harness = await _AuthHarness.create();
+      addTearDown(() => harness.close(tester));
+      final worker = AppAuthSessionManager(
+        localOwner: LocalOwnerAccess(harness.prefs),
+        caller: Caller(harness.client),
+        storage: KeyValueClientAuthSuccessStorage(
+          keyValueStorage: SharedPreferencesAuthStorage(harness.prefs),
+        ),
+      );
+      await worker.restore();
+      final check = worker.validateAuthentication();
+      await tester.pump();
+      harness.client.refresh.completeError(RefreshTokenExpiredException());
+      await check;
+      await harness.controller.initialize();
+      await tester.pump();
+      expect(harness.manager.isAuthenticated, isFalse);
+      expect(harness.controller.state, isA<AuthAuthenticated>());
+      expect(harness.client.calls, ['jwtRefresh.refreshAccessToken']);
+
+      Future<bool> reconnect() =>
+          harness.controller.signIn(_email, 'test-password', syncOnly: true);
+      expect(await reconnect(), isFalse);
+      expect(harness.controller.state, isA<AuthAuthenticated>());
+      harness.client.loginResult = _savedSession().copyWith(
+        authUserId: UuidValue.fromString(
+          'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12',
+        ),
+      );
+      expect(await reconnect(), isFalse);
+      expect(harness.manager.isAuthenticated, isFalse);
+      harness.client.loginResult = _savedSession();
+      expect(await reconnect(), isTrue);
+      expect(harness.manager.isAuthenticated, isTrue);
+    },
+  );
+
+  testWidgets(
+    'explicit offline logout blocks restart even with stale credentials',
+    (tester) async {
+      final harness = await _AuthHarness.create(withSession: false);
+      addTearDown(() => harness.close(tester));
+      harness.client.loginResult = _savedSession();
+      expect(await harness.controller.signIn(_email, 'test-password'), isTrue);
+      expect(LocalOwnerAccess(harness.prefs).active, isTrue);
+      await harness.manager.updateSignedInUser(null);
+      await harness.controller.signOut();
+      expect(LocalOwnerAccess(harness.prefs).active, isFalse);
+      await harness.manager.storage.set(_savedSession());
+      await harness.prefs.setString('motaz_signed_in_email', _email);
+      final restarted = AuthController(
+        client: harness.client,
+        sessionManager: harness.manager,
+      );
+      addTearDown(restarted.dispose);
+      await restarted.initialize();
+      await tester.pump();
+      expect(restarted.state, isA<AuthUnauthenticated>());
+      expect(harness.client.calls, ['emailIdp.login', 'auth.hasOwnerAccount']);
+      harness.client.owner.complete(true);
+      await tester.pump();
+      expect(harness.prefs.getString('local_data_marker'), 'keep-local-data');
     },
   );
 

@@ -9,6 +9,7 @@ import '../../../core/database/app_database.dart' hide Client;
 import '../../../core/database/device_service.dart';
 import '../../../core/database/enums/sync_status.dart';
 import '../../../core/logging/app_logger.dart';
+import '../domain/sync_failure.dart';
 
 typedef AttachmentApprovalRequester =
     Future<server.AttachmentUploadApproval> Function(
@@ -54,25 +55,27 @@ class AttachmentUploader {
   final Map<String, int> _retryCounts = {};
   static const int maxRetryCount = 5;
 
-  Future<void> processPending() async {
+  Future<Object?> processPending() async {
     final pending =
         await (_db.select(_db.localAttachmentStaging)
               ..where((t) => t.uploadStatus.equals('PENDING'))
               ..orderBy([(t) => OrderingTerm.asc(t.createdAt)]))
             .get();
     for (final entry in pending) {
-      await _processEntry(entry);
+      final interruption = await _processEntry(entry);
+      if (interruption != null) return interruption;
     }
+    return null;
   }
 
-  Future<void> _processEntry(LocalAttachmentStagingData entry) async {
+  Future<Object?> _processEntry(LocalAttachmentStagingData entry) async {
     final now = DateTime.now();
     final retryCount = _retryCounts[entry.id] ?? 0;
     if (retryCount > 0) {
       final nextRetryAt = entry.createdAt.add(
         _computeCumulativeDelay(retryCount),
       );
-      if (now.isBefore(nextRetryAt)) return;
+      if (now.isBefore(nextRetryAt)) return null;
     }
 
     await (_db.update(
@@ -96,11 +99,12 @@ class AttachmentUploader {
               .call(approvalRequest);
 
       if (!approval.approved) {
-        AppLogger.database.warning(
-          'Upload approval rejected: ${approval.rejectionReason ?? 'unknown'}',
-        );
+        if (approval.rejectionReason == 'Authentication required') {
+          throw server.ServerpodClientUnauthorized();
+        }
+        AppLogger.database.warning('Attachment upload approval rejected');
         await _markFailed(entry.id);
-        return;
+        return null;
       }
 
       final uploadUrl = approval.uploadUrl;
@@ -114,9 +118,9 @@ class AttachmentUploader {
 
       final file = File(entry.localFilePath);
       if (!await file.exists()) {
-        AppLogger.database.warning('File not found: ${entry.localFilePath}');
+        AppLogger.database.warning('Local attachment file not found');
         await _markFailed(entry.id);
-        return;
+        return null;
       }
 
       final uploaded = await (_upload ?? _uploadToCloudinary).call(
@@ -176,18 +180,31 @@ class AttachmentUploader {
           ),
         );
         _retryCounts.remove(entry.id);
-        AppLogger.database.info('Attachment uploaded: ${entry.id}');
+        AppLogger.database.info('Attachment uploaded');
       } else {
-        AppLogger.database.warning(
-          'Upload confirm failed: ${confirmResponse.errorMessage ?? 'unknown'}',
-        );
+        if (confirmResponse.errorMessage == 'Authentication required') {
+          throw server.ServerpodClientUnauthorized();
+        }
+        AppLogger.database.warning('Attachment confirmation rejected');
         await _markFailed(entry.id);
       }
     } catch (e) {
-      AppLogger.database.warning('Attachment upload error for ${entry.id}: $e');
+      final kind = syncFailureKind(e);
+      AppLogger.database.warning(
+        'Attachment upload interrupted (${kind.name})',
+      );
+      if (interruptsSyncBatch(e)) {
+        await (_db.update(
+          _db.localAttachmentStaging,
+        )..where((t) => t.id.equals(entry.id))).write(
+          const LocalAttachmentStagingCompanion(uploadStatus: Value('PENDING')),
+        );
+        return e;
+      }
       _retryCounts[entry.id] = retryCount + 1;
       await _markFailedWithRetry(entry.id);
     }
+    return null;
   }
 
   Future<({String publicId, String secureUrl})> _uploadToCloudinary(
@@ -231,8 +248,9 @@ class AttachmentUploader {
       final response = await request.close();
       final responseBody = await response.transform(utf8.decoder).join();
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw StateError(
-          'Attachment upload failed with HTTP ${response.statusCode}: $responseBody',
+        throw server.ServerpodClientException(
+          'Attachment upload failed',
+          response.statusCode,
         );
       }
 

@@ -2,7 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/auth/auth_provider.dart';
+import '../../../core/auth/auth_state.dart';
+import '../../auth/presentation/sign_in_screen.dart';
 import '../../sync/application/sync_providers.dart';
+import '../../sync/domain/sync_failure.dart';
 import '../../sync/domain/sync_state.dart';
 
 class SyncStatusBadge extends ConsumerWidget {
@@ -128,7 +132,12 @@ class SyncStatusBadge extends ConsumerWidget {
           final failedCount = ref.watch(failedOutboxCountProvider).value ?? 0;
           final conflictCount =
               ref.watch(unresolvedConflictCountProvider).value ?? 0;
+          final needsSignIn =
+              syncState.failure == SyncFailureKind.signInRequired;
+          final hasOutstanding = pendingCount + failedCount + conflictCount > 0;
           final statusLabel = switch (syncState.status) {
+            SyncPhase.idle when hasOutstanding =>
+              'توجد تغييرات تحتاج إلى مزامنة أو مراجعة',
             SyncPhase.idle =>
               syncState.lastSyncedAt != null
                   ? 'متزامن'
@@ -136,12 +145,21 @@ class SyncStatusBadge extends ConsumerWidget {
                   ? 'تم رفع معاملات؛ لم تكتمل دورة المزامنة'
                   : 'لم تتم المزامنة بعد',
             SyncPhase.pushing || SyncPhase.pulling => 'قيد المزامنة',
+            SyncPhase.error when needsSignIn => 'المزامنة تحتاج تسجيل الدخول',
             SyncPhase.error => 'خطأ في المزامنة',
+            SyncPhase.waiting
+                when syncState.lastUploadedAt != null &&
+                    (syncState.lastSyncedAt == null ||
+                        syncState.lastUploadedAt!.isAfter(
+                          syncState.lastSyncedAt!,
+                        )) =>
+              'نجح الرفع ولم تكتمل دورة المزامنة',
             SyncPhase.waiting => 'بانتظار الاتصال أو إعادة المحاولة تلقائيًا',
           };
 
           final hasCompletedSync =
               syncState.status == SyncPhase.idle &&
+              !hasOutstanding &&
               syncState.lastSyncedAt != null &&
               syncState.errorMessage == null;
           final statusIcon = switch (syncState.status) {
@@ -250,7 +268,22 @@ class SyncStatusBadge extends ConsumerWidget {
                           textAlign: TextAlign.right,
                         ),
                       ),
-                    if (syncState.status == SyncPhase.error ||
+                    if (needsSignIn)
+                      ElevatedButton(
+                        onPressed: () {
+                          final owner = ref.read(authStateProvider);
+                          if (owner is! AuthAuthenticated) return;
+                          Navigator.pop(sheetContext);
+                          Navigator.of(context).push<void>(
+                            MaterialPageRoute(
+                              builder: (_) =>
+                                  SignInScreen(syncEmail: owner.email),
+                            ),
+                          );
+                        },
+                        child: const Text('تسجيل الدخول للمزامنة'),
+                      )
+                    else if (syncState.status == SyncPhase.error ||
                         syncState.status == SyncPhase.waiting ||
                         failedCount > 0)
                       Padding(

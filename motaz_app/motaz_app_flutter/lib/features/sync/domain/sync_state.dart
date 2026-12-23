@@ -1,3 +1,5 @@
+import 'sync_failure.dart';
+
 enum SyncPhase {
   idle,
   pushing,
@@ -12,6 +14,7 @@ class SyncState {
   final DateTime? lastSyncedAt;
   final DateTime? lastUploadedAt;
   final String? errorMessage;
+  final SyncFailureKind? failure;
   final int unresolvedConflictCount;
   final int failedCount;
 
@@ -21,6 +24,7 @@ class SyncState {
     this.lastSyncedAt,
     this.lastUploadedAt,
     this.errorMessage,
+    this.failure,
     this.unresolvedConflictCount = 0,
     this.failedCount = 0,
   });
@@ -31,6 +35,7 @@ class SyncState {
     DateTime? lastSyncedAt,
     DateTime? lastUploadedAt,
     String? errorMessage,
+    SyncFailureKind? failure,
     bool clearError = false,
     int? unresolvedConflictCount,
     int? failedCount,
@@ -41,6 +46,7 @@ class SyncState {
       lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
       lastUploadedAt: lastUploadedAt ?? this.lastUploadedAt,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+      failure: clearError ? null : (failure ?? this.failure),
       unresolvedConflictCount:
           unresolvedConflictCount ?? this.unresolvedConflictCount,
       failedCount: failedCount ?? this.failedCount,

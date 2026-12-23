@@ -160,7 +160,8 @@ void main() {
           },
         );
 
-        await processor.processPending();
+        final interruption = await processor.processPending();
+        expect(interruption, isA<server.ServerpodClientException>());
 
         final product = await (db.select(
           db.products,
@@ -172,7 +173,7 @@ void main() {
         expect(product.name, 'Offline Product');
         expect(product.syncStatus, SyncStatus.PENDING);
         expect(product.rowVersion, 1);
-        expect(outbox.status, SyncOutboxStatus.FAILED);
+        expect(outbox.status, SyncOutboxStatus.PENDING);
         expect(outbox.retryCount, 0);
       },
     );
