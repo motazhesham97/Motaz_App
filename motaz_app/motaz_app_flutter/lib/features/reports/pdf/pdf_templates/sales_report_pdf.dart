@@ -23,7 +23,7 @@ class SalesReportPdf {
           pw.Text('تقرير المبيعات', style: styles.titleStyle),
           pw.SizedBox(height: 8),
           pw.Text(
-            '${_formatDate(range.start)} - ${_formatDate(range.end)}',
+            range.periodLabel,
             style: styles.bodyStyle,
           ),
           pw.SizedBox(height: 16),

@@ -389,7 +389,7 @@ class _ClientProductSalesReportScreenState
 
     final end = await showDatePicker(
       context: context,
-      initialDate: _range.end.subtract(const Duration(days: 1)),
+      initialDate: _range.lastDay.isBefore(start) ? start : _range.lastDay,
       firstDate: start,
       lastDate: DateTime(2100),
     );
@@ -448,9 +448,10 @@ class _ClientProductSalesReportScreenState
     try {
       final savedPath = await PdfGenerator.shareOrPrint(
         PdfReportRequest(PdfReportKind.products, data),
-        PdfReportFileNames.dated(
+        PdfReportFileNames.forRange(
           'تقرير مبيعات منتجات العميل',
-          subject: selectedClient.displayName,
+          subject: data.clientName,
+          range: data.dateRange,
         ),
       );
       if (!mounted) return;

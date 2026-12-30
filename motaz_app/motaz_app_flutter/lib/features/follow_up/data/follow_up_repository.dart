@@ -416,6 +416,17 @@ GROUP BY c.id, c.display_name, c.invoice_check_interval_days
     final rows = await _db
         .customSelect(
           '''
+-- Rank before checking dates, payments or returns: a new delivery
+-- supersedes the previous one even if it needs no reminder itself.
+WITH deliveries AS (
+  SELECT line.id, DENSE_RANK() OVER (
+    PARTITION BY invoice.client_id, line.product_id
+    ORDER BY invoice.invoice_date DESC, invoice.created_at DESC, invoice.id DESC
+  ) AS delivery_rank
+  FROM sales_invoices invoice
+  INNER JOIN sales_invoice_lines line ON line.invoice_id = invoice.id
+  WHERE invoice.status = ?
+)
 SELECT *
 FROM (
   SELECT
@@ -450,11 +461,12 @@ FROM (
     c.phone AS client_phone,
     p.name AS product_name,
     p.shelf_life_days AS shelf_life_days
-  FROM sales_invoice_lines sil
+  FROM deliveries
+  INNER JOIN sales_invoice_lines sil ON sil.id = deliveries.id
   INNER JOIN sales_invoices si ON si.id = sil.invoice_id
   INNER JOIN clients c ON c.id = si.client_id
   INNER JOIN products p ON p.id = sil.product_id
-  WHERE si.status = ?
+  WHERE deliveries.delivery_rank = 1
     AND p.shelf_life_days IS NOT NULL
     AND p.shelf_life_days > 0
     AND sil.production_date IS NOT NULL

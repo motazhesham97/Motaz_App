@@ -141,8 +141,8 @@ class _FinalMonthlyReportScreenState
         PdfReportRequest(PdfReportKind.monthly, data),
         PdfReportFileNames.monthly(
           'التقرير الشهري النهائي',
-          year: _selectedYear,
-          month: _selectedMonth,
+          year: data.year,
+          month: data.month,
         ),
       );
       if (!mounted) return;

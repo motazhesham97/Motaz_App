@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import '../../../core/utils/date_range.dart';
 import '../../free_samples/data/free_sample_repository.dart';
+import '../data/party_balance_report.dart';
 import '../data/report_models.dart';
 import '../data/sold_products_report.dart';
 import 'pdf_templates/sold_products_report_pdf.dart';
@@ -14,6 +15,7 @@ import 'pdf_templates/client_statement_pdf.dart';
 import 'pdf_templates/expense_report_pdf.dart';
 import 'pdf_templates/final_monthly_report_pdf.dart';
 import 'pdf_templates/free_sample_report_pdf.dart';
+import 'pdf_templates/party_balance_report_pdf.dart';
 import 'pdf_templates/sales_report_pdf.dart';
 
 enum PdfReportKind {
@@ -25,6 +27,7 @@ enum PdfReportKind {
   products,
   freeSamples,
   soldProducts,
+  partyBalance,
 }
 
 class PdfReportRequest {
@@ -60,6 +63,8 @@ class ReportPdfRenderer {
     final (request, fonts) = job;
     final styles = PdfStyles.fromFontData(fonts, warning: request.warning);
     final count = switch (request.kind) {
+      PdfReportKind.partyBalance =>
+        (request.data as PartyBalanceReportData).rows.length,
       PdfReportKind.statement =>
         (request.data as ClientStatementData).entries.length,
       PdfReportKind.sales => (request.data as SalesReportSummary).rows.length,
@@ -80,6 +85,10 @@ class ReportPdfRenderer {
       throw StateError('Report exceeds 5000 rows; choose a shorter date range');
     }
     final document = switch (request.kind) {
+      PdfReportKind.partyBalance => PartyBalanceReportPdf.generate(
+        styles,
+        request.data as PartyBalanceReportData,
+      ),
       PdfReportKind.statement => ClientStatementPdf.generate(
         styles,
         request.data as ClientStatementData,

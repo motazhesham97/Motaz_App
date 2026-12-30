@@ -52,6 +52,10 @@ void main() {
       );
       await tester.pumpAndSettle();
       final search = find.byKey(const ValueKey('party-transaction-search'));
+      expect(find.text('تصدير PDF'), findsOneWidget);
+      await tester.enterText(search, 'غير موجود');
+      await tester.pumpAndSettle();
+      expect(find.text('تصدير PDF'), findsNothing);
       await tester.enterText(search, 'ب');
       await tester.pumpAndSettle();
       expect(find.textContaining('بقالة طيبة'), findsOneWidget);
@@ -66,6 +70,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(ChoiceChip, 'اليوم'));
       await tester.pumpAndSettle();
+      expect(find.text('تصدير PDF'), findsOneWidget);
       expect(find.textContaining('بقالة طيبة'), findsOneWidget);
       expect(find.textContaining('بقالة الملكة'), findsNothing);
       expect(tester.takeException(), isNull);

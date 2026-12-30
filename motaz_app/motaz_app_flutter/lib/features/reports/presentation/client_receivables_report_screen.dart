@@ -357,7 +357,7 @@ class _ClientReceivablesReportScreenState
 
     final end = await showDatePicker(
       context: context,
-      initialDate: _range.end.subtract(const Duration(days: 1)),
+      initialDate: _range.lastDay.isBefore(start) ? start : _range.lastDay,
       firstDate: start,
       lastDate: DateTime(2100),
     );
@@ -441,11 +441,16 @@ class _ClientReceivablesReportScreenState
 
     setState(() => _isExporting = true);
     try {
-      final subject = _selectedClient?.displayName ?? _clientQuery.trim();
+      final subject =
+          _selectedClient?.displayName ??
+          (_clientQuery.trim().isNotEmpty && rows.length == 1
+              ? rows.single.clientName
+              : _clientQuery.trim());
       final savedPath = await PdfGenerator.shareOrPrint(
         PdfReportRequest(PdfReportKind.receivables, exportData),
-        PdfReportFileNames.dated(
+        PdfReportFileNames.forRange(
           'كشف مستحقات العملاء',
+          range: data.dateRange,
           subject: subject.isEmpty ? null : subject,
         ),
       );
@@ -463,18 +468,7 @@ class _ClientReceivablesReportScreenState
   String _filterLabel() {
     final client = _selectedClient?.displayName ?? _clientQuery.trim();
     final clientLabel = client.isEmpty ? 'كل العملاء' : client;
-    return '$clientLabel - ${_periodLabel(_period)}';
-  }
-
-  String _periodLabel(_ReportPeriod period) {
-    return switch (period) {
-      _ReportPeriod.today => 'اليوم',
-      _ReportPeriod.last7Days => 'آخر 7 أيام',
-      _ReportPeriod.thisMonth => 'هذا الشهر',
-      _ReportPeriod.lastMonth => 'الشهر الماضي',
-      _ReportPeriod.allTime => 'مدى العمل',
-      _ReportPeriod.custom => 'تاريخ خاص',
-    };
+    return '$clientLabel - ${_range.periodLabel}';
   }
 }
 

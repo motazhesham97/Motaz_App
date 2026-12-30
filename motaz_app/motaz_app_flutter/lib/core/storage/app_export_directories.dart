@@ -164,9 +164,17 @@ class AppExportDirectories {
     final candidate = File(p.join(directory.path, safeName));
     if (!await candidate.exists()) return candidate;
 
-    final stamp = _fileStamp(DateTime.now());
     final extension = p.extension(safeName);
     final baseName = p.basenameWithoutExtension(safeName);
+    if (extension.toLowerCase() == '.pdf') {
+      for (var copy = 1; ; copy++) {
+        final next = File(
+          p.join(directory.path, '$baseName ($copy)$extension'),
+        );
+        if (!await next.exists()) return next;
+      }
+    }
+    final stamp = _fileStamp(DateTime.now());
     return File(p.join(directory.path, '${baseName}_$stamp$extension'));
   }
 

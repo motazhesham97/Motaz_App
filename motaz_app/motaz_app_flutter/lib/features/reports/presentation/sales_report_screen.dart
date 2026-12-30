@@ -226,7 +226,7 @@ class _SalesReportScreenState extends ConsumerState<SalesReportScreen> {
           range: range,
           warning: loader.warning,
         ),
-        PdfReportFileNames.dated('تقرير المبيعات'),
+        PdfReportFileNames.forRange('تقرير المبيعات', range: range),
       );
       if (!mounted) return;
       PdfGenerator.showSavedSnackBar(

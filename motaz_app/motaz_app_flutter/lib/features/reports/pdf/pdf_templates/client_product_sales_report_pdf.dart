@@ -23,6 +23,7 @@ class ClientProductSalesReportPdf {
           ),
           pw.SizedBox(height: 8),
           pw.Text('العميل: ${data.clientName}', style: styles.bodyStyle),
+          pw.Text(data.dateRange.periodLabel, style: styles.bodyStyle),
           pw.Text(data.filterLabel, style: styles.bodyStyle),
           pw.SizedBox(height: 16),
           if (data.rows.isEmpty)

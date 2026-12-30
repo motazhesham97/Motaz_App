@@ -63,9 +63,7 @@ class _FreeSampleReportScreenState
   }
 
   String _filterLabel() {
-    final end = _selectedRange.end.subtract(const Duration(days: 1));
-    final range =
-        'من ${_formatDate(_selectedRange.start)} إلى ${_formatDate(end)}';
+    final range = _selectedRange.periodLabel;
     final beneficiary = _beneficiaryQuery.trim();
     if (beneficiary.isEmpty) return range;
     return '$range - المستفيد: $beneficiary';
@@ -77,15 +75,20 @@ class _FreeSampleReportScreenState
     }
     setState(() => _isExporting = true);
     try {
-      final subject = _beneficiaryQuery.trim();
+      final query = _beneficiaryQuery.trim();
+      final names = rows.map((row) => row.beneficiaryName).toSet();
+      final subject = query.isNotEmpty && names.length == 1
+          ? names.single
+          : query;
       final savedPath = await PdfGenerator.shareOrPrint(
         PdfReportRequest(
           PdfReportKind.freeSamples,
           rows,
           filterLabel: _filterLabel(),
         ),
-        PdfReportFileNames.dated(
+        PdfReportFileNames.forRange(
           'تقرير العينات المجانية',
+          range: _selectedRange,
           subject: subject.isEmpty ? null : subject,
         ),
       );

@@ -9,6 +9,9 @@ import '../../../core/utils/money_formatter.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../shared/widgets/app_drawer.dart';
 import '../../../shared/widgets/date_range_picker.dart';
+import '../../reports/data/party_balance_report.dart';
+import '../../reports/pdf/pdf_file_names.dart';
+import '../../reports/pdf/pdf_generator.dart';
 import '../application/party_balance_providers.dart';
 import '../data/party_balance_transaction.dart';
 import '../data/party_transaction_filter.dart';
@@ -28,6 +31,27 @@ class _PartyBalanceDetailScreenState
   PartyAccount get party => widget.party;
   DateRange _range = DateRange.allTime();
   String _query = '';
+  bool _isExporting = false;
+
+  Future<void> _exportPdf(PartyBalanceReportData report) async {
+    if (_isExporting) return;
+    setState(() => _isExporting = true);
+    try {
+      final savedPath = await PdfGenerator.shareOrPrint(
+        PdfReportRequest(PdfReportKind.partyBalance, report),
+        PdfReportFileNames.forRange(
+          'كشف رصيد الطرف',
+          subject: report.party.displayName,
+          range: report.filter.range,
+        ),
+      );
+      if (mounted) PdfGenerator.showSavedSnackBar(context, savedPath);
+    } catch (error) {
+      if (mounted) PdfGenerator.showExportError(context, error);
+    } finally {
+      if (mounted) setState(() => _isExporting = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -113,11 +137,15 @@ class _PartyBalanceDetailScreenState
               transactionsAsync.when(
                 skipLoadingOnReload: true,
                 data: (transactions) {
-                  final filtered = PartyTransactionFilter(
-                    range: _range,
-                    query: _query,
-                  ).apply(transactions);
-                  if (filtered.isEmpty) {
+                  final report = PartyBalanceReportData(
+                    party: party,
+                    filter: PartyTransactionFilter(
+                      range: _range,
+                      query: _query,
+                    ),
+                    transactions: transactions,
+                  );
+                  if (report.rows.isEmpty) {
                     return const Padding(
                       padding: EdgeInsets.symmetric(vertical: 48),
                       child: Center(child: Text('لا توجد معاملات مطابقة')),
@@ -128,16 +156,29 @@ class _PartyBalanceDetailScreenState
                       ListTile(
                         contentPadding: EdgeInsets.zero,
                         title: const Text('صافي النتائج'),
-                        trailing: Text(
-                          formatMoney(
-                            filtered.fold<int>(
-                              0,
-                              (sum, row) => sum + row.amount,
-                            ),
+                        trailing: Text(formatMoney(report.net)),
+                      ),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          onPressed: _isExporting
+                              ? null
+                              : () => _exportPdf(report),
+                          icon: _isExporting
+                              ? const SizedBox.square(
+                                  dimension: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.picture_as_pdf),
+                          label: Text(
+                            _isExporting ? 'جاري التصدير...' : 'تصدير PDF',
                           ),
                         ),
                       ),
-                      ...filtered.map((transaction) {
+                      const SizedBox(height: 12),
+                      ...report.rows.map((transaction) {
                         final canEdit =
                             transaction.type ==
                             PartyBalanceTransactionType.manualAddition;

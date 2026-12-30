@@ -138,7 +138,12 @@ class MainActivity : FlutterActivity() {
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
-            return publicDisplayPath(folderName, fileName)
+            // MediaStore can rename a repeated export. Show its actual name.
+            val savedName = if (mimeType == "application/pdf") {
+                resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null }
+            } else null
+            return publicDisplayPath(folderName, savedName ?: fileName)
         }
 
         val folder = File(
@@ -148,7 +153,14 @@ class MainActivity : FlutterActivity() {
         if (!folder.exists() && !folder.mkdirs()) {
             throw IllegalStateException("Could not create ${folder.absolutePath}")
         }
-        val target = File(folder, fileName)
+        var target = File(folder, fileName)
+        if (mimeType == "application/pdf") {
+            val baseName = target.nameWithoutExtension
+            var copy = 1
+            while (target.exists()) {
+                target = File(folder, "$baseName (${copy++}).pdf")
+            }
+        }
         target.writeBytes(bytes)
         return target.absolutePath
     }

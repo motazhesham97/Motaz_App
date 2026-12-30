@@ -6,8 +6,10 @@ import '../../../core/database/device_service.dart';
 import '../../../core/database/enums/expense_category.dart';
 import '../../../core/database/enums/parent_entity_type.dart';
 import '../../../core/database/enums/record_status.dart';
+import '../../../core/utils/date_range.dart';
 import '../../../core/utils/money_formatter.dart';
 import '../../../shared/widgets/audit_trail_sheet.dart';
+import '../../reports/data/expense_report_categories.dart';
 import '../../reports/data/report_models.dart';
 import '../../reports/pdf/pdf_generator.dart';
 import '../../reports/pdf/pdf_file_names.dart';
@@ -243,15 +245,30 @@ class _ExpenseListScreenState extends ConsumerState<ExpenseListScreen> {
     }
   }
 
+  DateRange get _reportRange {
+    final from = _advancedFromDate ?? _appliedDate;
+    final to = _advancedToDate ?? _appliedDate;
+    if (from == null || to == null) return DateRange.allTime();
+    return DateRange.custom(
+      _dateOnly(from),
+      DateTime(to.year, to.month, to.day + 1),
+    );
+  }
+
   Future<void> _exportPdf(List<Expense> expenses) async {
     if (_isExporting) {
       return;
     }
     setState(() => _isExporting = true);
     try {
+      final data = _buildReportData(expenses);
       final savedPath = await PdfGenerator.shareOrPrint(
-        PdfReportRequest(PdfReportKind.expenses, _buildReportData(expenses)),
-        PdfReportFileNames.dated('كشف المصروفات'),
+        PdfReportRequest(PdfReportKind.expenses, data),
+        PdfReportFileNames.forRange(
+          'كشف المصروفات',
+          range: _reportRange,
+          subject: data.categories.isAll ? null : data.categories.label,
+        ),
       );
       if (!mounted) return;
       PdfGenerator.showSavedSnackBar(context, savedPath);
@@ -265,7 +282,11 @@ class _ExpenseListScreenState extends ConsumerState<ExpenseListScreen> {
   }
 
   ExpenseReportData _buildReportData(List<Expense> expenses) {
+    final category = _advancedCategory ?? _appliedCategory;
     return ExpenseReportData(
+      categories: category == null
+          ? ExpenseReportCategories.all
+          : ExpenseReportCategories([category]),
       rows: expenses.map(_toReportRow).toList(),
       totalAmount: _totalAmount(expenses),
       filterLabel: _activeFilterLabel(),

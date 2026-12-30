@@ -3,14 +3,22 @@ import 'package:pdf/widgets.dart' as pw;
 
 import '../../../../core/database/enums/expense_category.dart';
 import '../../../../core/utils/money_formatter.dart';
+import '../../data/expense_report_categories.dart';
 import '../../data/report_models.dart';
 import '../pdf_styles.dart';
 
 class ExpenseReportPdf {
   static pw.Document generate(PdfStyles styles, ExpenseReportData data) {
     final doc = styles.createDocument();
-    final groups = _groupByDate(data.rows);
-    final totals = _ExpenseTotals.fromRows(data.rows);
+    final categories = data.categories;
+    final rows = data.rows
+        .where((row) => categories.selected.contains(row.category))
+        .toList();
+    final groups = _groupByDate(rows);
+    final totals = {for (final category in categories.selected) category: 0};
+    for (final row in rows) {
+      totals[row.category] = totals[row.category]! + row.amount;
+    }
 
     doc.addPage(
       styles.multiPage(
@@ -30,7 +38,7 @@ class ExpenseReportPdf {
             textAlign: pw.TextAlign.center,
           ),
           pw.SizedBox(height: 14),
-          if (data.rows.isEmpty)
+          if (rows.isEmpty)
             pw.Center(
               child: pw.Text(
                 'لا توجد مصروفات',
@@ -38,7 +46,7 @@ class ExpenseReportPdf {
               ),
             )
           else
-            _expenseTable(styles, groups, totals),
+            _expenseTable(styles, groups, categories, totals),
         ],
       ),
     );
@@ -49,8 +57,15 @@ class ExpenseReportPdf {
   static pw.Widget _expenseTable(
     PdfStyles styles,
     List<_ExpenseDayGroup> groups,
-    _ExpenseTotals totals,
+    ExpenseReportCategories categories,
+    Map<ExpenseCategory, int> totals,
   ) {
+    final widths = [
+      1.15,
+      if (categories.operational) 2.25,
+      if (categories.production) 2.25,
+      if (categories.hasDraws) 3.15,
+    ];
     return pw.Table(
       border: pw.TableBorder(
         top: const pw.BorderSide(color: PdfColors.grey600, width: 0.7),
@@ -66,11 +81,9 @@ class ExpenseReportPdf {
           width: 0.5,
         ),
       ),
-      columnWidths: const {
-        0: pw.FlexColumnWidth(1.15),
-        1: pw.FlexColumnWidth(2.25),
-        2: pw.FlexColumnWidth(2.25),
-        3: pw.FlexColumnWidth(3.15),
+      columnWidths: {
+        for (var i = 0; i < widths.length; i++)
+          i: pw.FlexColumnWidth(widths[i]),
       },
       children: [
         pw.TableRow(
@@ -78,27 +91,35 @@ class ExpenseReportPdf {
           decoration: const pw.BoxDecoration(color: PdfStyles.primaryColor),
           children: [
             _headerCell(styles, 'التاريخ'),
-            _headerCell(styles, 'التشغيلية'),
-            _headerCell(styles, 'الإنتاجية'),
-            _headerCell(styles, 'السحبيات'),
+            if (categories.operational) _headerCell(styles, 'التشغيلية'),
+            if (categories.production) _headerCell(styles, 'الإنتاجية'),
+            if (categories.hasDraws)
+              _headerCell(styles, ExpenseReportCategories.drawsLabel),
           ],
         ),
         for (final group in groups)
           pw.TableRow(
             children: [
               _dateCell(styles, group.date),
-              _entriesCell(styles, group.operational),
-              _entriesCell(styles, group.production),
-              _drawsCell(styles, group.draws),
+              if (categories.operational)
+                _entriesCell(styles, group.operational),
+              if (categories.production) _entriesCell(styles, group.production),
+              if (categories.hasDraws) _drawsCell(styles, group.draws),
             ],
           ),
         pw.TableRow(
           decoration: pw.BoxDecoration(color: PdfStyles.secondaryLightColor),
           children: [
             _summarySpacer(),
-            _categorySummaryCell(styles, totals.operational),
-            _categorySummaryCell(styles, totals.production),
-            _drawSummaryCell(styles, totals),
+            if (categories.operational)
+              _categorySummaryCell(
+                styles,
+                totals[ExpenseCategory.OPERATIONAL]!,
+              ),
+            if (categories.production)
+              _categorySummaryCell(styles, totals[ExpenseCategory.PRODUCTION]!),
+            if (categories.hasDraws)
+              _drawSummaryCell(styles, categories.selectedDraws, totals),
           ],
         ),
       ],
@@ -234,7 +255,15 @@ class ExpenseReportPdf {
     );
   }
 
-  static pw.Widget _drawSummaryCell(PdfStyles styles, _ExpenseTotals totals) {
+  static pw.Widget _drawSummaryCell(
+    PdfStyles styles,
+    List<ExpenseCategory> draws,
+    Map<ExpenseCategory, int> totals,
+  ) {
+    final totalDraws = draws.fold<int>(
+      0,
+      (sum, category) => sum + totals[category]!,
+    );
     return _tableCell(
       pw.Column(
         crossAxisAlignment: pw.CrossAxisAlignment.stretch,
@@ -244,17 +273,16 @@ class ExpenseReportPdf {
             style: pw.TextStyle(font: styles.boldFont, fontSize: 9),
           ),
           pw.SizedBox(height: 3),
-          _summaryLine(styles, 'معتز', totals.partnerDraw, PdfColors.teal700),
-          _summaryLine(styles, 'امي', totals.ownerDraw, PdfStyles.primaryColor),
-          _summaryLine(
-            styles,
-            'الهامش',
-            totals.marginDraw,
-            PdfColors.orange800,
-          ),
+          for (final category in draws)
+            _summaryLine(
+              styles,
+              _partyLabel(category),
+              totals[category]!,
+              _partyColor(category),
+            ),
           pw.SizedBox(height: 3),
           pw.Text(
-            '- المجموع الكلي: ${_formatAmount(totals.totalDraws)}',
+            '- المجموع الكلي: ${_formatAmount(totalDraws)}',
             style: pw.TextStyle(font: styles.boldFont, fontSize: 9),
           ),
         ],
@@ -379,53 +407,4 @@ class _ExpenseDayGroup {
   final List<ExpenseReportRow> operational = [];
   final List<ExpenseReportRow> production = [];
   final List<ExpenseReportRow> draws = [];
-}
-
-class _ExpenseTotals {
-  _ExpenseTotals({
-    required this.operational,
-    required this.production,
-    required this.ownerDraw,
-    required this.partnerDraw,
-    required this.marginDraw,
-  });
-
-  final int operational;
-  final int production;
-  final int ownerDraw;
-  final int partnerDraw;
-  final int marginDraw;
-
-  int get totalDraws => ownerDraw + partnerDraw + marginDraw;
-
-  factory _ExpenseTotals.fromRows(List<ExpenseReportRow> rows) {
-    var operational = 0;
-    var production = 0;
-    var ownerDraw = 0;
-    var partnerDraw = 0;
-    var marginDraw = 0;
-
-    for (final row in rows) {
-      switch (row.category) {
-        case ExpenseCategory.OPERATIONAL:
-          operational += row.amount;
-        case ExpenseCategory.PRODUCTION:
-          production += row.amount;
-        case ExpenseCategory.OWNER_DRAW:
-          ownerDraw += row.amount;
-        case ExpenseCategory.PARTNER_DRAW:
-          partnerDraw += row.amount;
-        case ExpenseCategory.MARGIN_DRAW:
-          marginDraw += row.amount;
-      }
-    }
-
-    return _ExpenseTotals(
-      operational: operational,
-      production: production,
-      ownerDraw: ownerDraw,
-      partnerDraw: partnerDraw,
-      marginDraw: marginDraw,
-    );
-  }
 }

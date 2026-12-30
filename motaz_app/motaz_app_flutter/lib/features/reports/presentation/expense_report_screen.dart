@@ -3,17 +3,17 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/database/app_database.dart';
-import '../../../core/database/enums/expense_category.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/money_formatter.dart';
 import '../../../shared/widgets/app_drawer.dart';
 import '../../expenses/application/expense_providers.dart';
-import '../../expenses/presentation/expense_form_screen.dart'
-    show categoryLabel;
+import '../../expenses/data/expense_category_labels.dart';
+import '../data/expense_report_categories.dart';
 import '../data/report_models.dart';
 import '../pdf/pdf_file_names.dart';
 import '../pdf/pdf_generator.dart';
 import 'widgets/date_range_picker.dart';
+import 'widgets/expense_category_picker.dart';
 
 class ExpenseReportScreen extends ConsumerStatefulWidget {
   const ExpenseReportScreen({super.key});
@@ -25,7 +25,7 @@ class ExpenseReportScreen extends ConsumerStatefulWidget {
 
 class _ExpenseReportScreenState extends ConsumerState<ExpenseReportScreen> {
   late DateRange _selectedRange;
-  ExpenseCategory? _selectedCategory;
+  ExpenseReportCategories _categories = ExpenseReportCategories.all;
   bool _isExporting = false;
 
   @override
@@ -39,9 +39,7 @@ class _ExpenseReportScreenState extends ConsumerState<ExpenseReportScreen> {
       final inRange =
           !expense.expenseDate.isBefore(_selectedRange.start) &&
           expense.expenseDate.isBefore(_selectedRange.end);
-      final matchesCategory =
-          _selectedCategory == null || expense.category == _selectedCategory;
-      return inRange && matchesCategory;
+      return inRange && _categories.selected.contains(expense.category);
     }).toList();
   }
 
@@ -54,14 +52,11 @@ class _ExpenseReportScreenState extends ConsumerState<ExpenseReportScreen> {
   }
 
   ExpenseReportData _buildReportData(List<Expense> expenses) {
-    final filterLabel = _selectedCategory == null
-        ? 'كل التصنيفات من ${_formatDate(_selectedRange.start)} إلى ${_formatDate(_selectedRange.end)}'
-        : '${categoryLabel(_selectedCategory!)} من ${_formatDate(_selectedRange.start)} إلى ${_formatDate(_selectedRange.end)}';
-
     return ExpenseReportData(
       rows: expenses.map(_toReportRow).toList(),
       totalAmount: _totalAmount(expenses),
-      filterLabel: filterLabel,
+      categories: _categories,
+      filterLabel: '${_categories.label} - ${_selectedRange.periodLabel}',
     );
   }
 
@@ -69,7 +64,7 @@ class _ExpenseReportScreenState extends ConsumerState<ExpenseReportScreen> {
     return ExpenseReportRow(
       id: expense.id,
       category: expense.category,
-      categoryLabel: categoryLabel(expense.category),
+      categoryLabel: expenseCategoryLabel(expense.category),
       expenseDate: expense.expenseDate,
       amount: expense.amount,
       note: expense.note,
@@ -84,7 +79,11 @@ class _ExpenseReportScreenState extends ConsumerState<ExpenseReportScreen> {
     try {
       final savedPath = await PdfGenerator.shareOrPrint(
         PdfReportRequest(PdfReportKind.expenses, _buildReportData(expenses)),
-        PdfReportFileNames.dated('كشف المصروفات'),
+        PdfReportFileNames.forRange(
+          'كشف المصروفات',
+          range: _selectedRange,
+          subject: _categories.isAll ? null : _categories.label,
+        ),
       );
       if (!mounted) return;
       PdfGenerator.showSavedSnackBar(context, savedPath);
@@ -116,24 +115,9 @@ class _ExpenseReportScreenState extends ConsumerState<ExpenseReportScreen> {
               padding: const EdgeInsets.all(16),
               child: Column(
                 children: [
-                  DropdownButtonFormField<ExpenseCategory?>(
-                    initialValue: _selectedCategory,
-                    decoration: const InputDecoration(labelText: 'التصنيف'),
-                    items: [
-                      const DropdownMenuItem<ExpenseCategory?>(
-                        value: null,
-                        child: Text('كل التصنيفات'),
-                      ),
-                      ...ExpenseCategory.values.map(
-                        (category) => DropdownMenuItem<ExpenseCategory?>(
-                          value: category,
-                          child: Text(categoryLabel(category)),
-                        ),
-                      ),
-                    ],
-                    onChanged: (value) {
-                      setState(() => _selectedCategory = value);
-                    },
+                  ExpenseCategoryPicker(
+                    value: _categories,
+                    onChanged: (value) => setState(() => _categories = value),
                   ),
                   const SizedBox(height: 12),
                   DateRangePickerWidget(
@@ -209,7 +193,7 @@ class _ExpenseReportScreenState extends ConsumerState<ExpenseReportScreen> {
                                   ),
                                 ),
                                 subtitle: Text(
-                                  '${formatMoney(expense.amount)} - ${_formatDate(expense.expenseDate)} - ${categoryLabel(expense.category)}',
+                                  '${formatMoney(expense.amount)} - ${_formatDate(expense.expenseDate)} - ${expenseCategoryLabel(expense.category)}',
                                 ),
                               ),
                             );

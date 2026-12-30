@@ -132,7 +132,7 @@ class _SoldProductsReportScreenState
     try {
       final path = await PdfGenerator.shareOrPrint(
         PdfReportRequest(PdfReportKind.soldProducts, data),
-        PdfReportFileNames.dated('المنتجات المباعة'),
+        PdfReportFileNames.forRange('المنتجات المباعة', range: data.range),
       );
       if (mounted) {
         PdfGenerator.showSavedSnackBar(context, path);

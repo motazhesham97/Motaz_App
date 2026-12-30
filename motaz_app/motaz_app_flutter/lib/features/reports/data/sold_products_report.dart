@@ -60,9 +60,5 @@ class SoldProductsReportData {
   late final List<SoldProductTotal> productTotals;
   int get totalQuantity =>
       productTotals.fold(0, (sum, product) => sum + product.quantity);
-  String get periodLabel {
-    String date(DateTime value) =>
-        '${value.year}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')}';
-    return 'من ${date(range.start)} إلى ${date(range.end.subtract(const Duration(days: 1)))}';
-  }
+  String get periodLabel => range.periodLabel;
 }

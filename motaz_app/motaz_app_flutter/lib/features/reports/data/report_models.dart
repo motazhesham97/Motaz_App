@@ -4,6 +4,7 @@ import '../../../core/database/enums/parent_entity_type.dart';
 import '../../../core/database/enums/expense_category.dart';
 import '../../../core/utils/date_range.dart';
 import '../../profit_distribution/domain/monthly_profit.dart';
+import 'expense_report_categories.dart';
 
 enum StatementEntryType { invoice, receipt, returnItem }
 
@@ -105,12 +106,14 @@ class ExpenseReportData {
   final List<ExpenseReportRow> rows;
   final int totalAmount;
   final String filterLabel;
+  final ExpenseReportCategories categories;
 
   ExpenseReportData({
     required this.rows,
     required this.totalAmount,
     required this.filterLabel,
-  });
+    ExpenseReportCategories? categories,
+  }) : categories = categories ?? ExpenseReportCategories.all;
 }
 
 class ProfitReportData {

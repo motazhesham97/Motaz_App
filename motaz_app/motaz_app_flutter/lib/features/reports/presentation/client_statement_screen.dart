@@ -337,7 +337,11 @@ class _ClientStatementScreenState extends ConsumerState<ClientStatementScreen> {
           exportData,
           warning: loader.warning,
         ),
-        PdfReportFileNames.dated('كشف حساب', subject: data.clientName),
+        PdfReportFileNames.forRange(
+          'كشف حساب',
+          subject: data.clientName,
+          range: data.dateRange,
+        ),
       );
       if (!mounted) return;
       PdfGenerator.showSavedSnackBar(

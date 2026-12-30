@@ -2,6 +2,16 @@ class DateRange {
   final DateTime start;
   final DateTime end;
   final DateRangeType type;
+
+  // Queries use an exclusive end, but the picker and reports show both days.
+  DateTime get lastDay => DateTime(end.year, end.month, end.day - 1);
+
+  String get periodLabel {
+    if (type == DateRangeType.allTime) return 'كل الفترات';
+    String date(DateTime value) => value.toIso8601String().split('T').first;
+    return 'من ${date(start)} إلى ${date(lastDay)}';
+  }
+
   bool get isFullMonth =>
       start == DateTime(start.year, start.month) &&
       end == DateTime(start.year, start.month + 1);

@@ -23,7 +23,7 @@ class ClientStatementPdf {
           pw.SizedBox(height: 4),
           pw.Center(
             child: pw.Text(
-              'في الفترة: ${_formatDate(data.dateRange.start)} : ${_formatDate(data.dateRange.end)}',
+              data.dateRange.periodLabel,
               style: styles.headerStyle,
             ),
           ),

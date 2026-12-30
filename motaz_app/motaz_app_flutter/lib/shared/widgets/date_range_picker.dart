@@ -22,7 +22,7 @@ class _DateRangePickerWidgetState extends State<DateRangePickerWidget> {
   late DateTime _endDate;
   int? _selectedChipIndex;
 
-  DateTime get _displayEnd => _endDate.subtract(const Duration(days: 1));
+  DateTime get _displayEnd => _selectedRange.lastDay;
 
   static const _quickFilters = [
     ('اليوم', DateRangeType.today),

@@ -59,6 +59,112 @@ Future<void> seedFollowUp(AppDatabase db) async {
 
 void main() {
   test(
+    'only the latest active delivery per customer and product can expire',
+    () async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      await seedFollowUp(db);
+      final oldDate = DateTime(2026, 12, 2);
+      final newDate = DateTime(2026, 12, 26);
+      var now = DateTime(2026, 12, 30);
+      final repo = FollowUpRepository(db, ReturnRepository(db), now: () => now);
+      const product = '44444444-4444-4444-8444-444444444444';
+      const other = '44444444-4444-4444-8444-444444444445';
+      const latest = '33333333-3333-4333-8333-333333333334';
+      for (final id in [product, other]) {
+        await db
+            .into(db.products)
+            .insert(
+              ProductsCompanion(
+                id: Value(id),
+                name: Value(
+                  id == product ? 'شوكولاتة دبي صغير' : 'شوكولاتة دبي كبير',
+                ),
+                defaultSalePrice: const Value(30000),
+                shelfLifeDays: const Value(30),
+                createdAt: Value(oldDate),
+                updatedAt: Value(oldDate),
+                deviceId: const Value(deviceId),
+              ),
+            );
+      }
+      await db
+          .update(db.salesInvoices)
+          .write(
+            SalesInvoicesCompanion(
+              invoiceDate: Value(oldDate),
+            ),
+          );
+      Future<void> line(
+        int index,
+        String sale,
+        String productId,
+        int quantity,
+        DateTime produced,
+      ) async {
+        await db
+            .into(db.salesInvoiceLines)
+            .insert(
+              SalesInvoiceLinesCompanion.insert(
+                id: '55555555-5555-4555-8555-55555555555$index',
+                invoiceId: sale,
+                productId: productId,
+                quantity: quantity,
+                unitPrice: 30000,
+                lineTotal: quantity * 30000,
+                productionDate: Value(produced),
+                createdAt: sale == latest ? newDate : oldDate,
+                updatedAt: now,
+              ),
+            );
+      }
+
+      Future<List<FollowUpTask>> expiry({bool upcoming = false}) async =>
+          (await repo.loadTasks(
+            includeUpcoming: upcoming,
+          )).where((t) => t.type == FollowUpTaskType.expiredProduct).toList();
+      await line(1, invoiceId, product, 10, DateTime(2026, 11, 30));
+      await line(2, invoiceId, other, 5, DateTime(2026, 11, 30));
+      expect(await expiry(), hasLength(2));
+      await db
+          .into(db.salesInvoices)
+          .insert(
+            SalesInvoicesCompanion(
+              id: const Value(latest),
+              localRef: const Value('INV-TEST-2'),
+              clientId: const Value(clientId),
+              invoiceDate: Value(newDate),
+              total: const Value(450000),
+              createdAt: Value(newDate),
+              updatedAt: Value(newDate),
+              deviceId: const Value(deviceId),
+            ),
+          );
+      await line(3, latest, product, 15, DateTime(2026, 12, 24));
+      expect((await expiry()).single.productId, other);
+      final next = (await expiry(
+        upcoming: true,
+      )).singleWhere((t) => t.productId == product);
+      expect(next.invoiceId, latest);
+      expect(next.dueAt, DateTime(2027, 1, 23));
+      now = DateTime(2027, 1, 23);
+      expect(
+        (await expiry()).singleWhere((t) => t.productId == product).quantity,
+        15,
+      );
+      await (db.update(
+        db.salesInvoices,
+      )..where((t) => t.id.equals(latest))).write(
+        const SalesInvoicesCompanion(status: Value(RecordStatus.VOIDED)),
+      );
+      expect(
+        (await expiry()).singleWhere((t) => t.productId == product).quantity,
+        10,
+      );
+    },
+  );
+
+  test(
     'a receipt resolves a credit alert and a later threshold crossing creates a fresh chronological episode',
     () async {
       final db = AppDatabase(NativeDatabase.memory());
