@@ -90,7 +90,8 @@ CREATE TABLE IF NOT EXISTS local_sync_lease (
         )
         .get();
     return {
-      for (final row in rows) row.read<String>('key'): row.read<String>('value'),
+      for (final row in rows)
+        row.read<String>('key'): row.read<String>('value'),
     };
   }
 
